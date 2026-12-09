@@ -126,7 +126,10 @@ export async function postAlert(
 
 const FAILURES_BEFORE_DOWN = 2; // two failed checks in a row (about 2 minutes) before alerting
 const CHECK_TIMEOUT_MS = 10_000;
-const MAX_MONITORS_PER_RUN = 40; // stay well under per-invocation subrequest limits
+// Stay well under per-invocation subrequest limits. Monitors are checked oldest-first, so with more
+// than this many across all workspaces each one is simply checked less often than once a minute.
+// A hosted, multi-tenant setup would want a per-workspace cap or a queue here.
+const MAX_MONITORS_PER_RUN = 40;
 
 interface MonitorRow {
   id: string;

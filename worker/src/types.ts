@@ -5,6 +5,8 @@ export interface Env {
   NOTIFY_QUEUE: Queue<NotifyJob>;
   ASSETS: Fetcher;
   JWT_SECRET: string;
+  SETUP_TOKEN?: string; // optional: the code the first account must sign up with
+  ALLOW_WORKSPACE_CREATION?: string; // "false" stops members creating workspaces
   ANTHROPIC_API_KEY?: string;
   GEMINI_API_KEY?: string;
   GEMINI_MODEL: string;

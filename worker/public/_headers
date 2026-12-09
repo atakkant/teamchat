@@ -1,0 +1,8 @@
+# Security headers for the web client (Workers Static Assets reads this file; it isn't served).
+# The login token is kept in localStorage, so the CSP is the second line of defence against
+# script injection: only this origin's own scripts can run, and the page can't be framed.
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  Permissions-Policy: camera=(), microphone=(), geolocation=()

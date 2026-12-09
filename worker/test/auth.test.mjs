@@ -238,4 +238,53 @@ describe("files", () => {
     const other = url.replace(encodeURIComponent("note.txt"), "other.txt");
     assert.equal((await fetch(other)).status, 403, "a link only opens the file it was made for");
   });
+
+  test("only images and plain text open in the browser; other files download, and all are sandboxed", async () => {
+    const mail = w.sql("SELECT email FROM users ORDER BY created_at LIMIT 1")[0].email;
+    const owner = await w.api("/api/auth/login", { json: { email: mail, password: "password123" } });
+    const fetchUploaded = async (content, type, name) => {
+      const form = new FormData();
+      form.append("file", new Blob([content], { type }), name);
+      const up = await fetch(`${w.base}/api/channels/general/files`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${owner.token}` },
+        body: form,
+      });
+      const { attachment } = await up.json();
+      const path = `/api/files/${attachment.key.split("/").map(encodeURIComponent).join("/")}`;
+      return fetch(w.base + path, { headers: { Authorization: `Bearer ${owner.token}` } });
+    };
+
+    for (const [content, type, name] of [
+      ["<script>alert(localStorage.token)</script>", "text/html", "evil.html"],
+      ['<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "image/svg+xml", "evil.svg"],
+      ["<x:script xmlns:x='http://www.w3.org/1999/xhtml'>alert(1)</x:script>", "application/xhtml+xml", "evil.xhtml"],
+    ]) {
+      const r = await fetchUploaded(content, type, name);
+      assert.equal(r.status, 200);
+      assert.equal(r.headers.get("content-type"), "application/octet-stream", name);
+      assert.match(r.headers.get("content-disposition"), /^attachment;/, name);
+      assert.match(r.headers.get("content-security-policy"), /^sandbox;/, name);
+    }
+
+    const png = await fetchUploaded(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), "image/png", "shot.png");
+    assert.equal(png.headers.get("content-type"), "image/png");
+    assert.match(png.headers.get("content-disposition"), /^inline;/);
+    assert.match(png.headers.get("content-security-policy"), /^sandbox;/);
+
+    const txt = await fetchUploaded("plain", "text/plain", "log.txt");
+    assert.equal(txt.headers.get("content-type"), "text/plain; charset=utf-8");
+    assert.match(txt.headers.get("content-disposition"), /^inline;/);
+  });
+});
+
+describe("web client", () => {
+  test("pages are sent with a strict Content-Security-Policy and can't be framed", async () => {
+    const r = await fetch(`${w.base}/`);
+    assert.equal(r.status, 200);
+    const csp = r.headers.get("content-security-policy") ?? "";
+    assert.match(csp, /script-src 'self'(;|$)/);
+    assert.match(csp, /frame-ancestors 'none'/);
+    assert.equal(r.headers.get("x-content-type-options"), "nosniff");
+  });
 });
