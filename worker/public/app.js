@@ -1,5 +1,5 @@
 // TeamChat web client — plain JS, no build step.
-import { renderMarkdown } from "./markdown.js";
+import { renderMarkdown, setMentionNames } from "./markdown.js";
 const $ = (id) => document.getElementById(id);
 const state = {
   token: localStorage.getItem("token"),
@@ -325,6 +325,16 @@ async function joinWorkspaceDialog() {
   if (code) await attempt(() => acceptInvite(code));
 }
 
+/** Member names, so "@Mia Chen" is highlighted as one mention (see markdown.js). */
+async function loadMentionNames() {
+  try {
+    const { members } = await api(`/api/workspaces/${state.workspaceId}/members`);
+    setMentionNames(members.map((m) => m.name));
+  } catch {
+    setMentionNames([]); // mentions still show, one word at a time
+  }
+}
+
 async function switchWorkspace(id) {
   state.workspaceId = id;
   localStorage.setItem("workspaceId", id);
@@ -335,7 +345,7 @@ async function switchWorkspace(id) {
   $("messages").replaceChildren();
   $("channel-title").textContent = "Select a channel";
   $("presence").textContent = "";
-  await loadChannels();
+  await Promise.all([loadChannels(), loadMentionNames()]);
   const last = state.channels.find((c) => c.id === localStorage.getItem(`lastChannel:${id}`)) || state.channels[0];
   if (last) openChannel(last);
 }
@@ -1079,6 +1089,7 @@ async function loadPeople() {
   $("member-error").textContent = "";
 
   const { members } = await api(`/api/workspaces/${state.workspaceId}/members`);
+  setMentionNames(members.map((m) => m.name));
   $("member-list").replaceChildren(
     ...members.map((p) => {
       const li = document.createElement("li");

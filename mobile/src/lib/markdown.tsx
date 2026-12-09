@@ -1,4 +1,4 @@
-import { memo, type ReactNode } from "react";
+import { createContext, memo, useContext, useMemo, type ReactNode } from "react";
 import { Linking, Platform, StyleSheet, Text, View } from "react-native";
 import type { Theme } from "./theme";
 
@@ -19,13 +19,32 @@ type Span = { text: string; bold?: boolean; italic?: boolean; strike?: boolean; 
 // One pass over the line: code spans and links first (their contents aren't formatted), then emphasis.
 // No lookbehind or \p{…} classes, to be safe on every JS engine: the character before italics and
 // mentions is captured (groups 7, 9 and 11) and kept as plain text.
-const INLINE =
-  /(`[^`\n]+`)|\[([^\]\n]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<]+[^\s<.,:;!?)\]'"])|\*\*([^*\n]+)\*\*|~~([^~\n]+)~~|(^|[^\w*])\*([^*\n]+)\*(?!\w)|(^|[^\w])_([^_\n]+)_(?!\w)|(^|[\s(])@([\w\u00C0-\u024F.-]+)/g;
+//
+// @mentions: names can contain spaces, so the screen provides the workspace's member names through
+// MentionNames. At each @ the longest matching name is highlighted ("@Mia Chen", or "@MiaChen"), the
+// same rule the server uses for notifications. Anything else (@channel, @llama) stops at the first space.
+const NAME_CHAR = "\\w\\u00C0-\\u024F";
+function inlinePattern(names: string[]): RegExp {
+  const alts = [...new Set(names.flatMap((n) => [n, n.replace(/\s+/g, "")]))]
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length)
+    .map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+") + `(?![${NAME_CHAR}])`);
+  const mention = [...alts, `[${NAME_CHAR}.-]+`].join("|");
+  return new RegExp(
+    "(`[^`\\n]+`)|\\[([^\\]\\n]+)\\]\\(([^)\\s]+)\\)|(https?:\\/\\/[^\\s<]+[^\\s<.,:;!?)\\]'\"])|\\*\\*([^*\\n]+)\\*\\*|~~([^~\\n]+)~~" +
+      "|(^|[^\\w*])\\*([^*\\n]+)\\*(?!\\w)|(^|[^\\w])_([^_\\n]+)_(?!\\w)" +
+      `|(^|[\\s(])@(${mention})`,
+    "gi",
+  );
+}
 
-function spans(line: string): Span[] {
+/** The current workspace's member names, so multi-word @mentions are highlighted whole. */
+export const MentionNames = createContext<string[]>([]);
+
+function spans(line: string, pattern: RegExp): Span[] {
   const out: Span[] = [];
   let last = 0;
-  for (const m of line.matchAll(INLINE)) {
+  for (const m of line.matchAll(pattern)) {
     if (m.index! > last) out.push({ text: line.slice(last, m.index) });
     if (m[1]) out.push({ text: m[1].slice(1, -1), code: true });
     else if (m[2]) {
@@ -44,9 +63,11 @@ function spans(line: string): Span[] {
 }
 
 function Inline({ line, t, base }: { line: string; t: Theme; base: object }) {
+  const names = useContext(MentionNames);
+  const pattern = useMemo(() => inlinePattern(names), [names]);
   return (
     <Text style={base} selectable>
-      {spans(line).map((s, i) => {
+      {spans(line, pattern).map((s, i) => {
         if (s.code) return <Text key={i} style={{ fontFamily: MONO, fontSize: 14, backgroundColor: t.codeBg }}>{` ${s.text} `}</Text>;
         if (s.link) {
           const url = s.link;

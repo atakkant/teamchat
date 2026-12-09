@@ -15,6 +15,20 @@ function safeUrl(url) {
   }
 }
 
+// @mentions. Names can contain spaces, so the renderer is told the workspace's member names: at each @
+// the longest matching name is highlighted ("@Mia Chen", or "@MiaChen"), the same rule the server uses
+// for notifications. Anything else (@channel, @llama, unknown names) is highlighted up to the first space.
+const WORD_MENTION = "[\\p{L}\\p{N}_.-]+";
+let mentionRe = new RegExp(`(^|[\\s(])@(${WORD_MENTION})`, "gu");
+
+export function setMentionNames(names) {
+  const alts = [...new Set(names.flatMap((n) => [n, n.replace(/\s+/g, "")]))]
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length)
+    .map((n) => escape(n).replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+") + "(?![\\p{L}\\p{N}_])");
+  mentionRe = new RegExp(`(^|[\\s(])@(${[...alts, WORD_MENTION].join("|")})`, "giu");
+}
+
 /** Inline formatting on already-escaped text. Code spans are cut out first so nothing inside them is formatted. */
 function inline(escaped) {
   const codes = [];
@@ -40,7 +54,7 @@ function inline(escaped) {
     .replace(/(^|[^\w*])\*([^*\n]+)\*(?!\w)/g, "$1<em>$2</em>")
     .replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, "$1<em>$2</em>")
     .replace(/~~([^~\n]+)~~/g, "<del>$1</del>")
-    .replace(/(^|[\s(])@([\p{L}\p{N}_.-]+)/gu, '$1<span class="mention">@$2</span>');
+    .replace(mentionRe, '$1<span class="mention">@$2</span>');
   return s
     .replace(/\u0001(\d+)\u0001/g, (_, i) => links[i])
     .replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[i]}</code>`);
