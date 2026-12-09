@@ -1,0 +1,66 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "teamchat",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+
+  // Static web client (public/) is served by Workers Assets; /api/* goes to the Worker.
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*"]
+  },
+
+  // Users, workspaces, channels, sessions, integrations. No database_id is needed: on the first
+  // `wrangler deploy` Wrangler creates the database, bucket and queue below, and later deploys
+  // find them by name.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "teamchat",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  // Shared documents and attachments.
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "teamchat-files" }],
+
+  // One Durable Object per channel: WebSockets, ordering, message history, AI streaming.
+  "durable_objects": {
+    "bindings": [{ "name": "CHANNEL", "class_name": "ChannelRoom" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ChannelRoom"] }],
+
+  // Notification fan-out runs off the hot path.
+  "queues": {
+    "producers": [{ "binding": "NOTIFY_QUEUE", "queue": "teamchat-notify" }],
+    "consumers": [{ "queue": "teamchat-notify", "max_batch_size": 50, "max_batch_timeout": 2 }]
+  },
+
+  // Uptime monitors are checked every minute.
+  "triggers": { "crons": ["* * * * *"] },
+
+  // Keep Worker logs so delivery problems can be traced from the dashboard or API.
+  "observability": { "enabled": true },
+
+  "vars": {
+    "AI_MODEL": "claude-opus-5-5",
+    "AI_EFFORT": "medium",
+    "AI_NAME": "Claude",
+    // @gemini: any model id from https://ai.google.dev/gemini-api/docs/models (the alias tracks the newest Flash)
+    "GEMINI_MODEL": "gemini-flash-latest",
+    // @llama: any text-generation model from https://developers.cloudflare.com/workers-ai/models/
+    "WORKERS_AI_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    // AI quotas: how many AI replies one person can ask for, and how many a whole workspace gets.
+    // Days are UTC days. Claude has its own lower limit because it's the most expensive model.
+    "AI_LIMIT_PER_MINUTE": "5",
+    "AI_LIMIT_PER_DAY": "50",
+    "AI_LIMIT_CLAUDE_PER_DAY": "20",
+    "AI_LIMIT_WORKSPACE_PER_DAY": "300"
+  },
+  "ai": { "binding": "AI" }
+  // Secrets (set with `wrangler secret put`, or in .dev.vars locally):
+  //   JWT_SECRET (signs one-minute WebSocket tickets and five-minute file links),
+  //   ANTHROPIC_API_KEY, GEMINI_API_KEY
+}

@@ -1,0 +1,84 @@
+export interface Env {
+  DB: D1Database;
+  FILES: R2Bucket;
+  CHANNEL: DurableObjectNamespace;
+  NOTIFY_QUEUE: Queue<NotifyJob>;
+  ASSETS: Fetcher;
+  JWT_SECRET: string;
+  ANTHROPIC_API_KEY?: string;
+  GEMINI_API_KEY?: string;
+  GEMINI_MODEL: string;
+  AI?: Ai; // Workers AI binding (optional: @llama says it isn't configured without it)
+  WORKERS_AI_MODEL: string;
+  AI_MODEL: string;
+  AI_EFFORT: string;
+  AI_NAME: string;
+  // AI quotas (numbers as strings, from wrangler vars). Defaults are in limits.ts.
+  AI_LIMIT_PER_MINUTE?: string;
+  AI_LIMIT_PER_DAY?: string;
+  AI_LIMIT_CLAUDE_PER_DAY?: string;
+  AI_LIMIT_WORKSPACE_PER_DAY?: string;
+}
+
+export interface Attachment {
+  key: string; // R2 object key
+  name: string;
+  size: number;
+  contentType: string;
+}
+
+export type Severity = "info" | "warning" | "critical" | "resolved";
+
+/** Present on messages posted by webhooks and uptime monitors. */
+export interface AlertInfo {
+  severity: Severity;
+  title: string;
+  source: string; // webhook, monitor or heartbeat name
+  /** Optional dedupe key: a RESOLVED alert with the same key closes the matching open alert. */
+  key?: string | null;
+}
+
+export interface AckInfo {
+  by: string; // user name, or "resolved automatically"
+  at: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  channelId: string;
+  userId: string; // "ai"/"ai:<provider>" for AI teammates, "bot:<id>" for webhooks and monitors, "system" for private notices
+  userName: string;
+  text: string;
+  attachment: Attachment | null;
+  alert?: AlertInfo | null;
+  ack?: AckInfo | null; // set when a critical/warning alert has been acknowledged
+  createdAt: number;
+}
+
+/** Sent from a channel Durable Object to the notification queue. */
+export interface NotifyJob {
+  channelId: string;
+  channelName: string;
+  channelKind: "public" | "private" | "dm";
+  message: ChatMessage;
+  /** Users with an open WebSocket on this channel right now; they don't need a push. */
+  onlineUserIds: string[];
+  /** Set when the cron re-sends an unacknowledged critical alert (1, 2, ...). */
+  reminder?: number;
+}
+
+/** Frames sent from server to clients over the channel WebSocket. */
+export type ServerFrame =
+  | { type: "history"; messages: ChatMessage[] }
+  | { type: "message"; message: ChatMessage }
+  | { type: "ai_start"; id: string; userId: string; userName: string; createdAt: number }
+  | { type: "ai_delta"; id: string; text: string }
+  | { type: "typing"; userId: string; userName: string }
+  | { type: "presence"; online: { userId: string; userName: string }[] }
+  | { type: "ack"; id: string; ack: AckInfo }
+  | { type: "error"; error: string };
+
+/** Frames sent from clients to the server. */
+export type ClientFrame =
+  | { type: "send"; text: string; attachment?: Attachment | null; clientId?: string }
+  | { type: "typing" };

@@ -1,0 +1,102 @@
+import { formatDuration, postAlert, sha256Hex } from "./alerts";
+import type { Env } from "./types";
+
+export interface HeartbeatRow {
+  id: string;
+  channel_id: string;
+  name: string;
+  period_sec: number;
+  grace_sec: number;
+  status: "new" | "up" | "late" | "failed";
+  last_ping: number | null;
+  last_change: number | null;
+  created_at: number;
+}
+
+const bot = (h: { id: string }) => ({ id: `heartbeat:${h.id}`, name: "Heartbeat" });
+const every = (sec: number) => formatDuration(sec * 1000);
+
+/**
+ * A job checked in. `failed` = it called /fail to report an error.
+ * Returns false for an unknown token.
+ */
+export async function recordPing(env: Env, token: string, failed: boolean, message: string): Promise<boolean> {
+  const h = await env.DB.prepare(
+    `SELECT id, channel_id, name, period_sec, grace_sec, status, last_ping, last_change, created_at
+     FROM heartbeats WHERE token_hash = ?`,
+  )
+    .bind(await sha256Hex(token))
+    .first<HeartbeatRow>();
+  if (!h) return false;
+
+  const now = Date.now();
+  const detail = message.trim().slice(0, 2000);
+
+  if (failed) {
+    // Alert on every reported failure: each one is a separate failed run.
+    await postAlert(
+      env,
+      h.channel_id,
+      bot(h),
+      { severity: "critical", title: `${h.name} reported a failure`, source: h.name },
+      detail || "The job called its /fail URL.",
+    );
+    await env.DB.prepare(
+      `UPDATE heartbeats SET status = 'failed', last_ping = ?, last_message = ?,
+         last_change = CASE WHEN status = 'failed' THEN last_change ELSE ? END
+       WHERE id = ?`,
+    )
+      .bind(now, detail || null, now, h.id)
+      .run();
+    return true;
+  }
+
+  if (h.status === "late" || h.status === "failed") {
+    const since = h.last_change ? ` after ${formatDuration(now - h.last_change)}` : "";
+    await postAlert(
+      env,
+      h.channel_id,
+      bot(h),
+      { severity: "resolved", title: `${h.name} is checking in again`, source: h.name },
+      h.status === "late" ? `Received a check-in${since}.` : `The job succeeded${since}.`,
+    );
+  }
+  await env.DB.prepare(
+    `UPDATE heartbeats SET status = 'up', last_ping = ?, last_message = NULL,
+       last_change = CASE WHEN status = 'up' THEN last_change ELSE ? END
+     WHERE id = ?`,
+  )
+    .bind(now, now, h.id)
+    .run();
+  return true;
+}
+
+/**
+ * Runs every minute from the cron trigger. A heartbeat is overdue when nothing arrived within
+ * period + grace of its last ping (or of its creation, if it never pinged). One alert per miss.
+ */
+export async function checkHeartbeats(env: Env, now = Date.now()): Promise<void> {
+  const { results } = await env.DB.prepare(
+    `SELECT id, channel_id, name, period_sec, grace_sec, status, last_ping, last_change, created_at
+     FROM heartbeats
+     WHERE status IN ('new', 'up')
+       AND ? > COALESCE(last_ping, created_at) + (period_sec + grace_sec) * 1000
+     LIMIT 100`,
+  )
+    .bind(now)
+    .all<HeartbeatRow>();
+
+  for (const h of results) {
+    const text = h.last_ping
+      ? `Expected a check-in every ${every(h.period_sec)}. The last one was ${formatDuration(now - h.last_ping)} ago.`
+      : `It was set up ${formatDuration(now - h.created_at)} ago and has never checked in. Is the job calling its URL?`;
+    await postAlert(
+      env,
+      h.channel_id,
+      bot(h),
+      { severity: "critical", title: `${h.name} missed its check-in`, source: h.name },
+      text,
+    );
+    await env.DB.prepare(`UPDATE heartbeats SET status = 'late', last_change = ? WHERE id = ?`).bind(now, h.id).run();
+  }
+}

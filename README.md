@@ -1,0 +1,240 @@
+# TeamChat
+
+Open-source team chat built for being on call. Channels, DMs and AI teammates, with server
+alerts that reach your phone. Runs entirely on Cloudflare's free and low-cost tiers, with an
+Android and iOS app.
+
+![TeamChat web client](docs/screenshots/web-light.png)
+
+- **Team chat:** workspaces, public and private channels, DMs, file sharing, Markdown, invite-only sign-up and roles.
+- **Alerting:** incoming webhooks (Grafana and Alertmanager work out of the box), uptime monitors, heartbeats for cron jobs and backups, and a small Linux server agent. Critical alerts push to every phone, repeat until someone taps **Acknowledge**, and close themselves when the problem is resolved.
+- **AI teammates:** mention `@claude`, `@gemini` or `@llama` in any channel. Replies stream to everyone, with per-person and per-workspace quotas so costs stay bounded.
+- **Self-hosted:** one Cloudflare Worker with D1, R2, Durable Objects and Queues. No servers to run. The mobile app can connect to any TeamChat server.
+
+```
+teamchat/
+├── worker/     Cloudflare Worker: API, real-time channels, AI, alerting, web client
+└── mobile/     Expo (React Native) app: chat + push notifications
+```
+
+<p>
+  <img src="docs/screenshots/web-dark.png" alt="Dark mode" width="62%">
+  <img src="docs/screenshots/web-phone.png" alt="Phone-sized browser" width="22%">
+</p>
+
+## Architecture
+
+| Piece | Cloudflare product | File |
+|---|---|---|
+| REST API, auth (PBKDF2 passwords, revocable sessions) | Worker | `worker/src/index.ts`, `auth.ts`, `sessions.ts` |
+| Workspaces, roles, invites | D1 | `worker/migrations/0005_workspaces_sessions.sql` |
+| Rate limits and AI quotas | D1 counters | `worker/src/limits.ts` |
+| Real-time channels and DMs | Durable Object per channel (WebSocket Hibernation + SQLite) | `worker/src/channel.ts` |
+| Users, channels, memberships, push tokens | D1 | `worker/migrations/0001_init.sql` |
+| Shared files | R2 | `index.ts` (`/files`) |
+| Push notifications | Queues → Expo Push API → APNs/FCM | `worker/src/notify.ts` |
+| AI teammates | Claude, Gemini and Workers AI, streamed through the channel's Durable Object | `worker/src/ai.ts` |
+| Web client | Workers Assets | `worker/public/` |
+
+**AI teammates:** mention one by name and it replies in the channel:
+
+| Mention | Provider | Setup | Model setting (`wrangler.jsonc`) |
+|---|---|---|---|
+| `@ai` or `@claude` | Claude (Anthropic) | secret `ANTHROPIC_API_KEY` from console.anthropic.com | `AI_MODEL`, `AI_EFFORT` |
+| `@gemini` | Gemini (Google) | secret `GEMINI_API_KEY` from aistudio.google.com | `GEMINI_MODEL` (default `gemini-flash-latest`) |
+| `@llama` | Workers AI (Cloudflare) | none, it uses the Worker's `AI` binding | `WORKERS_AI_MODEL` |
+
+**AI quotas:** every AI reply counts against the asker's quota and the workspace's quota, so nobody (including someone using a stolen account) can run up an unbounded API bill. The defaults are in `wrangler.jsonc` under `vars`: 5 requests a minute and 50 a day per person, 20 a day of those for Claude (the most expensive model), and 300 a day per workspace. Days are UTC days. When a limit is hit, only the asker sees a short notice, and nothing is sent to the AI provider. Claude replies are capped at 4,096 output tokens.
+
+Mention several at once (`@gemini @claude which is right?`) and each one answers. They all read the same history, and each sees the others' replies labelled "(AI)", so one can review another's answer. Alerts in the history are shown to them as `[CRITICAL alert from …]` lines, so you can ask "@claude what does this alert mean?". A provider without a key replies with what to configure. Webhooks, monitors and heartbeats never trigger an AI.
+
+**How the shared AI conversation works:** when someone mentions an AI teammate in a channel, the channel's Durable Object sends the last 40 messages to that model. Each line is labelled with its author, so the model sees a conversation between several people. The reply streams token by token over the same WebSocket to **everyone** in the channel. When it finishes, it's saved like any other message, so later questions build on it.
+
+**Who gets a push:** in DMs, the other person. In channels, people who are `@Name`-mentioned, or everyone on `@channel` / `@here`. The sender and anyone with the channel open at that moment are skipped.
+
+## Alerting (server down, app errors)
+
+Any channel can be an **alert channel**: open it in the web app, click **⚙**, and turn on **Alert channel**. Every message in it is then pushed to every member's phone. Critical and warning alerts use a separate high-priority notification channel on Android, and are time-sensitive on iOS, so they get through Focus modes.
+
+**Uptime monitors** (⚙ → Uptime monitors): the Worker checks each URL every minute from Cloudflare's network. A check fails on HTTP 4xx/5xx, a timeout (10 s), a connection error, or a missing keyword if you set one. After **2 failed checks in a row** it posts a critical **DOWN** alert, and when the URL responds again it posts **RESOLVED** with how long it was down. A long outage sends one alert, not one a minute. Up to 40 monitors are checked per minute.
+
+**Heartbeats** (⚙ → Heartbeats): for jobs that run on a schedule, such as backups, cron jobs and queue workers. These fail silently, so nothing else would tell you. Each heartbeat has a secret URL and an expected schedule (for example "every 1 day, alert if 30 min late"). The job calls the URL each time it succeeds. If no call arrives in time, the channel gets a critical **missed its check-in** alert, and the next call posts **RESOLVED**. A job can also call `<url>/fail` (optionally POSTing its error output) to report a failure right away. GET, HEAD and POST all work. A crontab line that does both:
+
+```
+0 3 * * * if /path/to/backup.sh > /tmp/job.log 2>&1; then curl -fsS -m 10 --retry 3 '<url>'; else curl -fsS -m 10 --retry 3 --data-binary @/tmp/job.log '<url>/fail'; fi
+```
+
+**Incoming webhooks** (⚙ → Incoming webhooks): each webhook is a secret URL. Anything that can make an HTTP POST can send alerts to it:
+
+```bash
+curl -X POST 'https://YOUR-WORKER/api/hooks/<token>' \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"Checkout API errors","text":"5xx rate above 5%","severity":"critical"}'
+```
+
+| Field | Notes |
+|---|---|
+| `title` | Shown as the notification title (also accepts `subject`, `summary`) |
+| `text` | Details (also `message`, `description`) |
+| `severity` | `critical` / `warning` / `info` / `resolved`. Common synonyms work too: `error`, `fatal`, `warn`, `ok` |
+
+A plain-text body works too and arrives as an `info` alert. Prometheus **Alertmanager** and **Grafana** alerting payloads are recognised automatically: point their webhook contact point at the URL. Messages from webhooks never trigger the AI.
+
+Sending an alert from your own app's error handler, for example in Node.js:
+
+```js
+process.on("uncaughtException", async (err) => {
+  await fetch(process.env.ALERT_WEBHOOK_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title: `Crash in ${process.env.SERVICE_NAME}`, text: err.stack, severity: "critical" }),
+  });
+  process.exit(1);
+});
+```
+
+**Acknowledge:** critical and warning alerts have an **Acknowledge** button in the app, the web client and on the phone notification itself. Everyone in the channel sees who acknowledged it. A critical alert nobody has acknowledged is pushed again every 5 minutes, up to 12 times. A **RESOLVED** alert from the same source closes it automatically. For webhooks, send the same `key` on the problem and its resolution (`dedup_key`, `fingerprint` and Alertmanager's `groupKey` also work). Without a key, a RESOLVED alert closes every open alert from that webhook.
+
+### Server agent (Linux)
+
+`worker/public/agent/` is a small bash agent that is served by the Worker. It runs every minute from a systemd timer. Each run it pings a heartbeat, so you hear about it if the server dies, freezes or loses its network. It also checks the server and posts to a webhook when something breaks, and again when it recovers:
+
+| Check | Severity |
+|---|---|
+| A listed systemd service isn't active, or any systemd unit has failed | critical, with its last log lines |
+| A Docker container is unhealthy or restarting, or a listed container isn't running | critical, with its last log lines |
+| Disk ≥ 90% / ≥ 97% | warning / critical |
+| Available memory < 10% | warning |
+| Server rebooted | info |
+
+Install it with a heartbeat (every 1 min, 3 min grace) and a webhook from ⚙:
+
+```bash
+curl -fsSL https://YOUR-WORKER/agent/install.sh | sudo HEARTBEAT_URL='<heartbeat url>' WEBHOOK_URL='<webhook url>' SERVICES='nginx postgresql' CONTAINERS='app' bash
+```
+
+Settings live in `/etc/teamchat-agent.conf`. Run `teamchat-agent --test` to send a test alert.
+
+Treat a webhook URL like a password: anyone who has it can post to the channel. If one leaks, delete it in ⚙ and create a new one.
+
+## Workspaces, roles and invites
+
+- **Sign-up is invite-only.** On a new deployment, the first account becomes the owner of the first workspace. After that, nobody can sign up without an invite link. A workspace admin creates one under **People & invites** (role, how many uses, and expiry; default: one use, 7 days). Links look like `https://…/#invite=CODE`. The code is in the `#` part, which browsers never send to servers, and only its hash is stored. Invites can be revoked.
+- **Several teams on one deployment.** Each workspace has its own channels, `#general`, people and DMs. People only see the members of workspaces they're in. Anyone can create a new workspace (the top-left menu on the web, or tap the title in the app) and becomes its owner. Someone with an account joins another workspace by opening its invite link while signed in, or pasting it into the app.
+- **Roles** (per workspace):
+
+  | | Member | Admin | Owner |
+  |---|---|---|---|
+  | Chat, create channels, acknowledge alerts | ✓ | ✓ | ✓ |
+  | See monitors, heartbeats, webhooks | ✓ | ✓ | ✓ |
+  | Change alert settings; add or delete monitors, heartbeats, webhooks; send test alerts | | ✓ | ✓ |
+  | Invite members, remove members | | ✓ | ✓ |
+  | Invite admins, change roles, remove admins and owners | | | ✓ |
+
+  A workspace always keeps at least one owner. Removing someone takes effect immediately: their channel memberships are deleted and their open connections are closed. If they're in no workspace any more, all their sessions are signed out.
+
+## Sessions and sign-in
+
+- A sign-in creates a **session**: a random token whose hash is stored in D1. It ends after **14 days without use**, or 90 days after sign-in, whichever comes first. Signing out revokes it on the server.
+- **Signed-in devices** (web sidebar) lists your sessions. Sign out one device (a lost phone), or everywhere except the current one.
+- The token is only accepted in the `Authorization` header, never in a URL, so it can't end up in logs. WebSockets (which browsers can't add headers to) use a **one-minute ticket** from `POST /api/channels/:id/ws-ticket`, tied to that channel and session. Files are fetched with the header, or opened through a **five-minute signed link** for that one file (`POST /api/files/link`).
+- Sign-in attempts are rate-limited (10 per 15 minutes per email, 30 per IP), as are sign-ups, invite lookups and webhook posts (120 a minute per webhook).
+
+## Tests
+
+```bash
+cd worker
+npm test                 # unit tests, then integration tests
+npm run test:unit        # pure functions (alert parsing, mentions, signing), a few seconds
+npm run test:integration # starts a real `wrangler dev` with an empty local database per file
+```
+
+The integration tests (`worker/test/*.test.mjs`) run the real Worker, Durable Objects, D1 and Queues locally. They cover invite-only sign-up, sessions and revocation, WebSocket tickets, file links, roles, workspace separation, AI quotas, webhook alerts, acknowledge and reminders, and heartbeats. They need no Cloudflare account: they run with a copy of the config without the Workers AI binding, and never call an AI provider. GitHub Actions runs them on every push (`.github/workflows/ci.yml`).
+
+## Run locally
+
+```bash
+cd worker
+npm install
+cp .dev.vars.example .dev.vars        # then set JWT_SECRET (and ANTHROPIC_API_KEY for AI replies)
+npm run db:migrate:local
+npm run dev                           # http://localhost:8787
+```
+
+Open http://localhost:8787 and create the first account (it becomes the owner). Under **People & invites**, create an invite link and open it in a private window to create a second account, then chat between them. Without an API key, `@ai` answers with a "not configured" message.
+
+## Deploy to Cloudflare
+
+You need a Cloudflare account and Node.js 22. Check Cloudflare's current plan limits for
+Workers, Durable Objects and Queues; a small team fits comfortably in the lowest tiers.
+
+```bash
+git clone <this repository> teamchat && cd teamchat/worker
+npm ci
+npx wrangler login
+npx wrangler d1 create teamchat                 # no need to copy the id: Wrangler finds it by name
+npx wrangler r2 bucket create teamchat-files
+npx wrangler queues create teamchat-notify
+npm run db:migrate:remote
+npx wrangler secret put JWT_SECRET              # a long random string, e.g. from `openssl rand -base64 48`
+npx wrangler secret put ANTHROPIC_API_KEY       # for @claude (optional)
+npx wrangler secret put GEMINI_API_KEY          # for @gemini (optional)
+npm run deploy
+```
+
+Open the URL Wrangler prints and create the first account: it becomes the owner. Invite your
+team from **People & invites**.
+
+- The model, effort level and AI quotas are set in `wrangler.jsonc` under `vars` (`AI_MODEL`, `AI_EFFORT`, `AI_LIMIT_*`).
+- To use your own domain, add a [custom domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) to the Worker.
+- **Updating:** pull the latest code, then run `npm run db:migrate:remote` and `npm run deploy`.
+
+## Mobile app
+
+The app works with any TeamChat server: the sign-in screen has a **Server** field, and pasting
+an invite link fills it in. To build and distribute your own copy:
+
+```bash
+cd mobile
+npm ci
+cp .env.example .env
+```
+
+1. In `.env`, set `APP_ID` (for example `com.yourname.teamchat`) and, optionally, `TEAMCHAT_SERVER_URL`, the server the sign-in screen suggests. For local development, use your computer's LAN IP (for example `http://192.168.1.20:8787`) and run the Worker with `npx wrangler dev --ip 0.0.0.0`.
+2. Push notifications need an [EAS](https://expo.dev/eas) project: run `npx eas-cli@latest init` and put the project id in `EAS_PROJECT_ID` (and your Expo account in `EXPO_OWNER`).
+3. **Android push:** create a Firebase project, add an Android app with your `APP_ID`, download `google-services.json` into `mobile/` (it's git-ignored), and upload an FCM service-account key to EAS ([Expo docs](https://docs.expo.dev/push-notifications/fcm-credentials/)). **iOS:** you need an Apple Developer account; EAS sets up the APNs key for you.
+4. Builds on Expo's servers don't see your `.env` or `google-services.json`. Add them as EAS environment variables:
+   ```bash
+   npx eas-cli@latest env:set --environment preview --environment production --name APP_ID --value com.yourname.teamchat --visibility plaintext
+   npx eas-cli@latest env:set --environment preview --environment production --name GOOGLE_SERVICES_JSON --type file --value ./google-services.json --visibility secret
+   ```
+   Do the same for `EAS_PROJECT_ID`, `EXPO_OWNER` and `TEAMCHAT_SERVER_URL`.
+5. Build an installable Android APK with `npx eas-cli@latest build --platform android --profile preview`, or a development build with `--profile development` and run `npx expo start`.
+
+Push notifications don't work in Expo Go on Android. Tapping a notification opens that channel or DM.
+
+## Not built yet (natural next steps)
+
+- **Unread counts and badges.** Track a last-read message per user in D1. Today each client only has a socket for the channel it has open.
+- **Threads and reactions.** Add a `parent_id` column and a `reaction` frame type.
+- **Web push for browsers.** The web client shows desktop notifications only while its tab is open. Real web push needs VAPID keys and a service worker.
+- **AI over documents.** Extract text from uploads in a queue job, embed it into Vectorize and give Claude a search tool.
+- **Search.** Use D1 FTS5, or index messages from the Durable Objects.
+- **Per-channel roles.** Roles are per workspace; a channel can't yet have its own admins.
+- **Deleting an account.** Removing someone from a workspace ends their access, but their messages stay in the channels. There's no self-service account deletion or data export yet.
+- **Password reset and email verification.** Both need an email provider; today an owner or admin has to remove and re-invite someone who forgets their password.
+
+## Contributing
+
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md); you'll be asked to sign the [Contributor License Agreement](CLA.md) on your first pull request. Please report security problems privately as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+Copyright (C) 2026 Atakan Tuncer.
+
+TeamChat is free software: you can redistribute it and/or modify it under the terms of the
+[GNU Affero General Public License](LICENSE), version 3 only. If you run a modified version of
+TeamChat as a service for other people, the AGPL requires you to make your modified source code
+available to them.
+
+For other licensing arrangements (for example a commercial licence), contact the maintainer.

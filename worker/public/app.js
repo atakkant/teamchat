@@ -1,0 +1,1308 @@
+// TeamChat web client — plain JS, no build step.
+import { renderMarkdown } from "./markdown.js";
+const $ = (id) => document.getElementById(id);
+const state = {
+  token: localStorage.getItem("token"),
+  user: JSON.parse(localStorage.getItem("user") || "null"),
+  channels: [],
+  workspaces: [],
+  workspaceId: localStorage.getItem("workspaceId"),
+  role: "member", // your role in the current workspace: owner, admin or member
+  current: null, // { id, name, kind }
+  ws: null,
+  reconnectDelay: 1000,
+  typing: new Map(), // userName -> timeout
+  pendingFile: null,
+};
+
+// ---------- API ----------
+async function api(path, opts = {}) {
+  const headers = { ...(opts.headers || {}) };
+  if (state.token) headers.Authorization = `Bearer ${state.token}`;
+  if (opts.json) {
+    headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(opts.json);
+  }
+  const res = await fetch(path, { ...opts, headers });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && state.token) clearSession(); // signed out elsewhere, or the session expired
+  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  return data;
+}
+
+// ---------- Auth ----------
+// Invite links look like https://…/#invite=CODE. The code is in the #fragment, so it never reaches server logs.
+function inviteFromUrl() {
+  const m = location.hash.match(/invite=([A-Za-z0-9_-]{20,})/);
+  return m ? m[1] : null;
+}
+function clearInviteFromUrl() {
+  history.replaceState(null, "", location.pathname + location.search);
+}
+
+let signupMode = false;
+let firstUser = false; // nobody has an account yet: the first one becomes the owner, no invite needed
+function setSignupMode(on) {
+  signupMode = on;
+  document.querySelectorAll(".signup-only").forEach((el) => el.classList.toggle("hidden", !on));
+  $("auth-form").querySelector(".invite-field").classList.toggle("hidden", !on || firstUser);
+  $("auth-submit").textContent = on ? (firstUser ? "Create owner account" : "Create account") : "Sign in";
+  $("auth-subtitle").textContent = on
+    ? firstUser
+      ? "Create the first account. You'll own this TeamChat and invite your team."
+      : "Create your account with your invite"
+    : "Sign in to your team";
+  $("auth-toggle").textContent = on ? "Have an account? Sign in" : "Have an invite? Create an account";
+}
+$("auth-toggle").onclick = () => setSignupMode(!signupMode);
+
+async function showAuth() {
+  $("auth").classList.remove("hidden");
+  const invite = inviteFromUrl();
+  try {
+    firstUser = (await api("/api/auth/config")).signup === "first-user";
+  } catch {
+    firstUser = false;
+  }
+  if (invite) {
+    $("invite-input").value = invite;
+    try {
+      const { invite: info } = await api(`/api/invites/${invite}`);
+      $("invite-banner").textContent = `You're invited to join ${info.workspace} as ${info.role === "admin" ? "an admin" : "a member"}. Create an account, or sign in if you already have one.`;
+    } catch (err) {
+      $("invite-banner").textContent = err.message;
+    }
+    $("invite-banner").classList.remove("hidden");
+  }
+  setSignupMode(firstUser || !!invite);
+}
+$("auth-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  $("auth-error").textContent = "";
+  try {
+    const data = await api(signupMode ? "/api/auth/signup" : "/api/auth/login", {
+      method: "POST",
+      json: Object.fromEntries(f),
+    });
+    state.token = data.token;
+    state.user = data.user;
+    localStorage.setItem("token", data.token);
+    localStorage.setItem("user", JSON.stringify(data.user));
+    if (signupMode) clearInviteFromUrl(); // the invite was used to sign up
+    start();
+  } catch (err) {
+    $("auth-error").textContent = err.message;
+  }
+};
+function clearSession() {
+  localStorage.removeItem("token");
+  localStorage.removeItem("user");
+  state.token = null;
+  state.ws?.close();
+  location.reload();
+}
+async function signOut() {
+  try {
+    await api("/api/auth/logout", { method: "POST" }); // revokes the token on the server, not just here
+  } catch {
+    /* already invalid */
+  }
+  clearSession();
+}
+$("sign-out").onclick = signOut;
+
+// ---------- Small UI kit: toasts, confirm and prompt dialogs ----------
+const ui = {
+  toast(text, kind = "") {
+    const el = document.createElement("div");
+    el.className = `toast ${kind}`;
+    el.textContent = text;
+    $("toasts").append(el);
+    setTimeout(() => el.remove(), kind === "error" ? 6000 : 3500);
+  },
+
+  /**
+   * Shows a dialog with fields and resolves with their values, or null if cancelled.
+   * fields: [{ name, label, placeholder, value, type: "text" | "checkbox", hint }]
+   */
+  form({ title, text, fields = [], submit = "OK", danger = false }) {
+    return new Promise((resolve) => {
+      const dlg = $("ui-dialog");
+      const form = $("ui-form");
+      form.replaceChildren();
+      const head = document.createElement("div");
+      head.className = "settings-head";
+      const h = document.createElement("h3");
+      h.textContent = title;
+      head.append(h);
+      form.append(head);
+      if (text) {
+        const p = document.createElement("p");
+        p.className = "muted";
+        p.style.margin = "0";
+        p.textContent = text;
+        form.append(p);
+      }
+      for (const f of fields) {
+        const label = document.createElement("label");
+        const input = document.createElement("input");
+        input.name = f.name;
+        if (f.type === "checkbox") {
+          label.className = "check";
+          input.type = "checkbox";
+          input.checked = !!f.value;
+          label.append(input, f.label);
+        } else {
+          input.type = "text";
+          input.value = f.value ?? "";
+          input.placeholder = f.placeholder ?? "";
+          input.required = f.required ?? true;
+          input.autocomplete = "off";
+          label.append(f.label, input);
+        }
+        form.append(label);
+        if (f.hint) {
+          const hint = document.createElement("span");
+          hint.className = "muted small";
+          hint.style.marginTop = "-6px";
+          hint.textContent = f.hint;
+          form.append(hint);
+        }
+      }
+      const err = document.createElement("p");
+      err.className = "error";
+      const actions = document.createElement("div");
+      actions.className = "dialog-actions";
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.className = "btn secondary";
+      cancel.textContent = "Cancel";
+      const ok = document.createElement("button");
+      ok.type = "submit";
+      ok.className = `btn${danger ? " danger" : ""}`;
+      ok.textContent = submit;
+      actions.append(cancel, ok);
+      form.append(err, actions);
+
+      let done = false;
+      const finish = (v) => {
+        if (done) return;
+        done = true;
+        dlg.close();
+        resolve(v);
+      };
+      cancel.onclick = () => finish(null);
+      dlg.onclose = () => finish(null);
+      form.onsubmit = (e) => {
+        e.preventDefault();
+        const values = {};
+        for (const f of fields) {
+          const input = form.elements[f.name];
+          values[f.name] = f.type === "checkbox" ? input.checked : input.value.trim();
+        }
+        finish(values);
+      };
+      dlg.showModal();
+      form.querySelector("input[type=text]")?.focus();
+      if (!fields.length) ok.focus();
+    });
+  },
+
+  async confirm(title, text, { submit = "OK", danger = false } = {}) {
+    return (await ui.form({ title, text, submit, danger })) !== null;
+  },
+};
+
+/** Runs an async action and shows any error as a toast instead of an alert box. */
+async function attempt(fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    ui.toast(err.message, "error");
+  }
+}
+
+function initials(name) {
+  return (name || "?").trim().split(/\s+/).slice(0, 2).map((p) => p[0]?.toUpperCase() ?? "").join("") || "?";
+}
+
+function svgIcon(id) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "i");
+  const use = document.createElementNS(ns, "use");
+  use.setAttribute("href", `#${id}`);
+  svg.append(use);
+  return svg;
+}
+
+// Popup menus (workspace switcher, account menu): one open at a time, closed by any outside click or Esc.
+function toggleMenu(menu, button) {
+  const open = menu.classList.contains("hidden");
+  document.querySelectorAll(".menu-pop").forEach((m) => m.classList.add("hidden"));
+  menu.classList.toggle("hidden", !open);
+  button.setAttribute("aria-expanded", String(open));
+}
+document.addEventListener("click", (e) => {
+  if (!e.target.closest(".menu-pop, #ws-button, #me-button")) document.querySelectorAll(".menu-pop").forEach((m) => m.classList.add("hidden"));
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") document.querySelectorAll(".menu-pop").forEach((m) => m.classList.add("hidden"));
+});
+$("me-button").onclick = () => toggleMenu($("me-menu"), $("me-button"));
+$("ws-button").onclick = () => toggleMenu($("ws-menu"), $("ws-button"));
+$("me-menu").addEventListener("click", () => $("me-menu").classList.add("hidden"));
+
+// ---------- Workspaces ----------
+async function loadWorkspaces() {
+  const { workspaces } = await api("/api/workspaces");
+  state.workspaces = workspaces;
+  if (!workspaces.some((w) => w.id === state.workspaceId)) state.workspaceId = workspaces[0]?.id ?? null;
+  renderWorkspaceMenu();
+}
+
+function renderWorkspaceMenu() {
+  const current = state.workspaces.find((w) => w.id === state.workspaceId);
+  $("ws-name").textContent = current?.name ?? "No workspace";
+  $("ws-avatar").textContent = initials(current?.name ?? "?");
+  $("ws-role").textContent = current ? current.role : "";
+  const item = (content, onClick, cls = "") => {
+    const b = document.createElement("button");
+    b.className = cls;
+    b.append(...content);
+    b.onclick = () => {
+      $("ws-menu").classList.add("hidden");
+      onClick();
+    };
+    return b;
+  };
+  const items = state.workspaces.map((w) => {
+    const av = document.createElement("span");
+    av.className = "ws-avatar";
+    av.textContent = initials(w.name);
+    const role = document.createElement("span");
+    role.className = "role";
+    role.textContent = w.role;
+    return item([av, w.name, role], () => attempt(() => switchWorkspace(w.id)), w.id === state.workspaceId ? "current" : "");
+  });
+  $("ws-menu").replaceChildren(
+    ...items,
+    document.createElement("hr"),
+    item([svgIcon("i-users"), "Join with an invite link…"], joinWorkspaceDialog),
+    item([svgIcon("i-plus"), "Create a workspace…"], createWorkspaceDialog),
+  );
+}
+
+async function createWorkspaceDialog() {
+  const v = await ui.form({
+    title: "Create a workspace",
+    text: "A separate team with its own channels and people. You'll be its owner.",
+    fields: [{ name: "name", label: "Name", placeholder: "e.g. Acme Ops" }],
+    submit: "Create",
+  });
+  if (!v) return;
+  await attempt(async () => {
+    const { workspace } = await api("/api/workspaces", { method: "POST", json: { name: v.name } });
+    await loadWorkspaces();
+    await switchWorkspace(workspace.id);
+    ui.toast(`Created ${workspace.name}`, "ok");
+  });
+}
+
+async function joinWorkspaceDialog() {
+  const v = await ui.form({
+    title: "Join a workspace",
+    fields: [{ name: "link", label: "Invite link or code", placeholder: "https://…/#invite=…" }],
+    submit: "Join",
+  });
+  const code = v?.link.match(/([A-Za-z0-9_-]{20,})\s*$/)?.[1];
+  if (v && !code) return ui.toast("That doesn't look like an invite link", "error");
+  if (code) await attempt(() => acceptInvite(code));
+}
+
+async function switchWorkspace(id) {
+  state.workspaceId = id;
+  localStorage.setItem("workspaceId", id);
+  state.current = null;
+  state.ws?.close();
+  state.ws = null;
+  renderWorkspaceMenu();
+  $("messages").replaceChildren();
+  $("channel-title").textContent = "Select a channel";
+  $("presence").textContent = "";
+  await loadChannels();
+  const last = state.channels.find((c) => c.id === localStorage.getItem(`lastChannel:${id}`)) || state.channels[0];
+  if (last) openChannel(last);
+}
+
+async function acceptInvite(code) {
+  const { workspace, alreadyMember } = await api("/api/invites/accept", { method: "POST", json: { invite: code } });
+  await loadWorkspaces();
+  await switchWorkspace(workspace.id);
+  ui.toast(alreadyMember ? `You're already in ${workspace.name}` : `You joined ${workspace.name}`, "ok");
+}
+
+// ---------- Sidebar ----------
+async function loadChannels() {
+  const { channels, browse, workspace } = await api(`/api/channels?workspace=${encodeURIComponent(state.workspaceId)}`);
+  state.channels = channels;
+  state.role = workspace.role;
+  $("me-role").textContent = workspace.role;
+  const render = (el, items, onClick, prefix, extra) => {
+    el.replaceChildren(
+      ...items.map((c) => {
+        const li = document.createElement("li");
+        const p = document.createElement("span");
+        p.className = "prefix";
+        p.textContent = prefix(c);
+        const n = document.createElement("span");
+        n.className = "name";
+        n.textContent = c.name;
+        li.append(p, n);
+        if (extra) li.append(extra(c));
+        li.dataset.id = c.id;
+        li.title = c.name;
+        li.classList.toggle("active", state.current?.id === c.id);
+        li.onclick = () => onClick(c);
+        return li;
+      }),
+    );
+  };
+  const prefix = (c) => (c.notify === "all" ? "🔔" : c.kind === "private" ? "🔒" : "#");
+  render($("channel-list"), channels.filter((c) => c.kind !== "dm"), openChannel, prefix);
+  const dms = channels.filter((c) => c.kind === "dm");
+  render($("dm-list"), dms, openChannel, () => "●");
+  if (!dms.length) {
+    const li = document.createElement("li");
+    li.className = "empty-nav";
+    li.textContent = "No conversations yet";
+    li.style.cursor = "default";
+    $("dm-list").replaceChildren(li);
+  }
+  render(
+    $("browse-list"),
+    browse,
+    (c) =>
+      attempt(async () => {
+        await api(`/api/channels/${c.id}/join`, { method: "POST" });
+        await loadChannels();
+        openChannel(c);
+      }),
+    () => "#",
+    () => {
+      const j = document.createElement("span");
+      j.className = "join";
+      j.textContent = "Join";
+      return j;
+    },
+  );
+  $("browse-section").classList.toggle("hidden", !browse.length);
+}
+
+$("new-channel").onclick = async () => {
+  const v = await ui.form({
+    title: "Create a channel",
+    fields: [
+      { name: "name", label: "Name", placeholder: "e.g. deploys", hint: "Lowercase letters, numbers, - and _." },
+      { name: "private", label: "Private: only people you add can see it", type: "checkbox" },
+    ],
+    submit: "Create",
+  });
+  if (!v) return;
+  await attempt(async () => {
+    const { channel } = await api("/api/channels", {
+      method: "POST",
+      json: { name: v.name, kind: v.private ? "private" : "public", workspaceId: state.workspaceId },
+    });
+    await loadChannels();
+    openChannel(channel);
+  });
+};
+
+$("new-dm").onclick = () =>
+  attempt(async () => {
+    const { users } = await api(`/api/users?workspace=${encodeURIComponent(state.workspaceId)}`);
+    const others = users.filter((u) => u.id !== state.user.id);
+    $("user-list").replaceChildren(
+      ...(others.length
+        ? others.map((u) => {
+            const li = document.createElement("li");
+            const av = document.createElement("span");
+            av.className = "avatar";
+            av.style.background = colorFor(u.name);
+            av.textContent = initials(u.name);
+            li.append(av, u.name);
+            li.onclick = () =>
+              attempt(async () => {
+                $("dm-dialog").close();
+                const { channel } = await api("/api/dms", { method: "POST", json: { userId: u.id, workspaceId: state.workspaceId } });
+                await loadChannels();
+                openChannel(channel);
+              });
+            return li;
+          })
+        : [Object.assign(document.createElement("p"), { className: "muted", textContent: "Nobody else is in this workspace yet. Invite people under People & invites." })]),
+    );
+    $("dm-dialog").showModal();
+  });
+
+$("menu").onclick = () => $("sidebar").classList.toggle("open");
+$("scrim").onclick = () => $("sidebar").classList.remove("open");
+
+// ---------- Channel + WebSocket ----------
+function openChannel(channel) {
+  state.current = channel;
+  $("sidebar").classList.remove("open");
+  $("channel-title").textContent = channel.kind === "dm" ? channel.name : `${channel.kind === "private" ? "🔒" : "#"} ${channel.name}`;
+  document.querySelectorAll("nav li").forEach((li) => li.classList.toggle("active", li.dataset.id === channel.id));
+  $("messages").replaceChildren();
+  $("presence").textContent = "Connecting…";
+  $("channel-settings").classList.toggle("hidden", channel.kind === "dm");
+  $("input").placeholder = channel.kind === "dm" ? `Message ${channel.name}` : `Message #${channel.name}`;
+  localStorage.setItem(`lastChannel:${state.workspaceId}`, channel.id);
+  connect();
+}
+
+function setConnected(ok) {
+  $("conn-banner").classList.toggle("hidden", ok);
+}
+
+async function connect() {
+  state.ws?.close();
+  const channelId = state.current.id;
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const retry = () => {
+    if (state.current?.id !== channelId) return;
+    setConnected(false);
+    setTimeout(() => state.current?.id === channelId && connect(), state.reconnectDelay);
+    state.reconnectDelay = Math.min(state.reconnectDelay * 2, 15000);
+  };
+  // Browsers can't send headers on a WebSocket, so ask for a one-minute ticket instead of putting the
+  // session token in the URL (URLs end up in logs).
+  let ticket;
+  try {
+    ({ ticket } = await api(`/api/channels/${channelId}/ws-ticket`, { method: "POST" }));
+  } catch (err) {
+    console.warn(err);
+    return retry();
+  }
+  if (state.current?.id !== channelId) return; // switched channels while waiting
+  const ws = new WebSocket(`${proto}://${location.host}/api/channels/${channelId}/ws?ticket=${encodeURIComponent(ticket)}`);
+  state.ws = ws;
+  ws.onopen = () => {
+    state.reconnectDelay = 1000;
+    setConnected(true);
+  };
+  ws.onmessage = (e) => handleFrame(JSON.parse(e.data));
+  ws.onclose = (e) => {
+    if (state.ws !== ws || state.current?.id !== channelId) return; // we switched channels on purpose
+    if (e.code === 4003) {
+      ui.toast("You were removed from this workspace", "error");
+      return setTimeout(() => location.reload(), 1500);
+    }
+    retry();
+  };
+}
+
+// ---------- Message list: grouping, day dividers, streaming ----------
+const GROUP_MS = 5 * 60_000;
+const dayKey = (ts) => new Date(ts).toDateString();
+function dayLabel(ts) {
+  const d = new Date(ts);
+  const today = new Date();
+  const yesterday = new Date(Date.now() - 86400_000);
+  if (d.toDateString() === today.toDateString()) return "Today";
+  if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
+  return d.toLocaleDateString([], { weekday: "long", month: "long", day: "numeric", ...(d.getFullYear() !== today.getFullYear() ? { year: "numeric" } : {}) });
+}
+
+function lastMessageEl(container, before = null) {
+  let el = before ? before.previousElementSibling : container.lastElementChild;
+  while (el && !el.classList.contains("msg")) {
+    if (el.classList.contains("day-divider")) return null; // a new day always starts a new group
+    el = el.previousElementSibling;
+  }
+  return el;
+}
+
+/** Same person, same day, within five minutes, and neither is an alert or notice: show without repeating the name. */
+function continues(prevEl, m) {
+  return (
+    !!prevEl &&
+    !m.alert &&
+    m.userId !== "system" &&
+    !prevEl.classList.contains("alert") &&
+    !prevEl.classList.contains("notice") &&
+    prevEl.dataset.userId === m.userId &&
+    m.createdAt - Number(prevEl.dataset.createdAt) < GROUP_MS
+  );
+}
+
+/** Appends a message (with a day divider when the day changes) and returns its element. */
+function appendMessage(m) {
+  const box = $("messages");
+  box.querySelector(".empty-state")?.remove();
+  const lastDivider = [...box.querySelectorAll(".day-divider")].pop();
+  if (!lastDivider || lastDivider.dataset.day !== dayKey(m.createdAt)) {
+    const div = document.createElement("div");
+    div.className = "day-divider";
+    div.dataset.day = dayKey(m.createdAt);
+    div.textContent = dayLabel(m.createdAt);
+    box.append(div);
+  }
+  const el = renderMessage(m, continues(lastMessageEl(box), m));
+  box.append(el);
+  return el;
+}
+
+function showEmptyState() {
+  const ch = state.current;
+  const box = $("messages");
+  const div = document.createElement("div");
+  div.className = "empty-state";
+  const big = document.createElement("div");
+  big.className = "big";
+  big.append(svgIcon("i-chat"));
+  const h = document.createElement("h3");
+  h.textContent = ch?.kind === "dm" ? `This is the start of your conversation with ${ch.name}` : `Welcome to #${ch?.name ?? ""}`;
+  const p = document.createElement("p");
+  p.textContent =
+    ch?.kind === "dm"
+      ? "Messages here are only between the two of you."
+      : "Say hello, share a file, or ask an AI teammate with @claude, @gemini or @llama. Admins can connect alerts with the ⚙ button.";
+  div.append(big, h, p);
+  box.replaceChildren(div);
+}
+
+// Streaming AI replies are re-rendered as Markdown at most once per frame.
+const pendingRender = new Map();
+function renderStreaming(id) {
+  if (pendingRender.has(id)) return;
+  pendingRender.set(
+    id,
+    requestAnimationFrame(() => {
+      pendingRender.delete(id);
+      const row = document.querySelector(`[data-msg-id="${id}"]`);
+      const el = row?.querySelector(".text");
+      if (el) el.innerHTML = renderMarkdown(row.dataset.raw ?? "");
+      scrollToBottom();
+    }),
+  );
+}
+
+function handleFrame(f) {
+  switch (f.type) {
+    case "history":
+      $("messages").replaceChildren();
+      if (!f.messages.length) showEmptyState();
+      for (const m of f.messages) appendMessage(m);
+      scrollToBottom(true);
+      break;
+    case "message": {
+      const existing = document.querySelector(`[data-msg-id="${f.message.id}"]`);
+      if (existing) {
+        // The final AI message replaces its streaming placeholder in place.
+        existing.replaceWith(renderMessage(f.message, existing.classList.contains("cont")));
+      } else {
+        appendMessage(f.message);
+      }
+      clearTyping(f.message.userName);
+      scrollToBottom(f.message.userId === state.user.id);
+      if (document.hidden && f.message.userId !== state.user.id) notifyDesktop(f.message);
+      break;
+    }
+    case "ai_start": {
+      if (document.querySelector(`[data-msg-id="${f.id}"]`)) break; // already showing this reply
+      const el = appendMessage({ id: f.id, userId: f.userId ?? "ai", userName: f.userName, text: "", createdAt: f.createdAt });
+      el.classList.add("streaming");
+      scrollToBottom();
+      break;
+    }
+    case "ai_delta": {
+      const row = document.querySelector(`[data-msg-id="${f.id}"]`);
+      if (row) {
+        row.dataset.raw = (row.dataset.raw ?? "") + f.text;
+        renderStreaming(f.id);
+      }
+      break;
+    }
+    case "ack": {
+      const el = document.querySelector(`[data-msg-id="${f.id}"] .ack-area`);
+      if (el) el.replaceWith(renderAck(f.id, f.ack));
+      break;
+    }
+    case "typing":
+      showTyping(f.userName);
+      break;
+    case "presence": {
+      const others = f.online.filter((u) => u.userId !== state.user.id);
+      const sub = $("presence");
+      sub.replaceChildren();
+      if (!f.online.length) break;
+      const dot = document.createElement("span");
+      dot.className = "online-dot";
+      sub.append(dot, others.length ? `${others.map((u) => u.userName).join(", ")} ${others.length === 1 ? "is" : "are"} here` : "Only you are here right now");
+      break;
+    }
+    case "error":
+      ui.toast(f.error, "error");
+  }
+}
+
+// ---------- Rendering ----------
+function colorFor(name) {
+  let h = 0;
+  for (const c of name) h = (h * 31 + c.charCodeAt(0)) % 360;
+  return `hsl(${h} 42% 42%)`;
+}
+
+function filePath(key) {
+  return `/api/files/${key.split("/").map(encodeURIComponent).join("/")}`;
+}
+
+// Images are fetched with the session header and shown from memory, so no token is ever in a URL.
+async function loadImage(img, key) {
+  try {
+    const res = await fetch(filePath(key), { headers: { Authorization: `Bearer ${state.token}` } });
+    if (!res.ok) throw new Error(res.status);
+    img.src = URL.createObjectURL(await res.blob());
+  } catch {
+    img.alt = "Image unavailable";
+  }
+}
+
+// Opening a file uses a five-minute signed link for that one file.
+async function openFile(key) {
+  const tab = window.open("", "_blank");
+  try {
+    const { url } = await api("/api/files/link", { method: "POST", json: { key } });
+    if (tab) tab.location = url;
+    else location.href = url;
+  } catch (err) {
+    tab?.close();
+    ui.toast(err.message, "error");
+  }
+}
+
+const SEVERITY_ICON = { critical: "🔴", warning: "🟠", info: "🔵", resolved: "✅" };
+
+const fmtTime = (ts) => new Date(ts).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+const fmtWhen = (ts) => new Date(ts).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+
+/** "Acknowledged by X" for a handled alert, or the Acknowledge button for an open one. */
+function renderAck(messageId, ack) {
+  const area = document.createElement("div");
+  area.className = "ack-area";
+  if (ack) {
+    area.classList.add("acked");
+    area.textContent = ack.by === "resolved automatically" ? `✓ Resolved automatically · ${fmtWhen(ack.at)}` : `✓ Acknowledged by ${ack.by} · ${fmtWhen(ack.at)}`;
+    return area;
+  }
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "ack-btn";
+  btn.textContent = "Acknowledge";
+  btn.onclick = async () => {
+    btn.disabled = true;
+    try {
+      const r = await api(`/api/channels/${state.current.id}/messages/${messageId}/ack`, { method: "POST" });
+      area.replaceWith(renderAck(messageId, r.ack));
+    } catch (err) {
+      btn.disabled = false;
+      ui.toast(err.message, "error");
+    }
+  };
+  area.append(btn);
+  return area;
+}
+
+// Avatar colour per AI teammate: Claude (@ai/@claude), Gemini (@gemini), Workers AI (@llama).
+const AI_COLORS = { ai: "#6b4fbb", "ai:gemini": "#1a73e8", "ai:llama": "#e8710a" };
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function renderMessage(m, cont = false) {
+  const isAI = m.userId === "ai" || m.userId.startsWith("ai:");
+  const isBot = m.userId.startsWith("bot:");
+  const isNotice = m.userId === "system"; // private, unsaved notice (e.g. AI limit reached)
+  const row = el("div", `msg${isAI ? " ai" : ""}${isNotice ? " notice" : ""}${m.alert ? ` alert sev-${m.alert.severity}` : ""}${cont ? " cont" : ""}`);
+  row.dataset.msgId = m.id;
+  row.dataset.userId = m.userId;
+  row.dataset.createdAt = String(m.createdAt);
+  row.dataset.raw = m.text ?? "";
+
+  const avatar = el("div", "avatar");
+  avatar.style.background = isAI ? (AI_COLORS[m.userId] ?? "#6b4fbb") : isBot || isNotice ? "#5b6670" : colorFor(m.userName);
+  avatar.textContent = isAI ? "✦" : isBot ? "⚡" : isNotice ? "i" : initials(m.userName);
+
+  const hoverTime = el("span", "hover-time", fmtTime(m.createdAt));
+  const body = el("div", "body");
+
+  if (m.alert) {
+    const meta = el("div", "meta");
+    meta.append(
+      el("span", "badge", m.alert.severity),
+      el("span", "alert-title", m.alert.title),
+      el("time", "", `${m.userName} · ${fmtWhen(m.createdAt)}`),
+    );
+    body.append(meta, el("div", "text", m.text));
+    if (m.alert.severity === "critical" || m.alert.severity === "warning") body.append(renderAck(m.id, m.ack));
+    row.append(avatar, body);
+    return row;
+  }
+
+  const meta = el("div", "meta");
+  meta.append(el("strong", "", isNotice ? "TeamChat" : m.userName));
+  if (isAI) meta.append(el("span", "tag", "AI"));
+  if (isNotice) meta.append(el("span", "tag", "only you can see this"));
+  meta.append(el("time", "", fmtTime(m.createdAt)));
+  const text = el("div", "text");
+  text.innerHTML = renderMarkdown(m.text ?? ""); // escapes everything first; see markdown.js
+  body.append(meta, text);
+
+  if (m.attachment) {
+    const a = el("a", "file");
+    a.href = "#";
+    a.onclick = (e) => {
+      e.preventDefault();
+      openFile(m.attachment.key);
+    };
+    if (m.attachment.contentType.startsWith("image/")) {
+      const img = document.createElement("img");
+      img.alt = m.attachment.name;
+      loadImage(img, m.attachment.key);
+      a.append(img);
+    } else {
+      a.append("📄", el("span", "fname", m.attachment.name), el("span", "muted small", `${Math.max(1, Math.round(m.attachment.size / 1024))} KB`));
+    }
+    body.append(a);
+  }
+  row.append(avatar, hoverTime, body);
+  return row;
+}
+
+function scrollToBottom(force = false) {
+  const el = $("messages");
+  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 150;
+  if (force || nearBottom) el.scrollTop = el.scrollHeight;
+}
+
+function showTyping(name) {
+  clearTimeout(state.typing.get(name));
+  state.typing.set(name, setTimeout(() => clearTyping(name), 3000));
+  renderTyping();
+}
+function clearTyping(name) {
+  clearTimeout(state.typing.get(name));
+  state.typing.delete(name);
+  renderTyping();
+}
+function renderTyping() {
+  const names = [...state.typing.keys()];
+  $("typing").textContent = names.length ? `${names.join(", ")} ${names.length > 1 ? "are" : "is"} typing…` : "";
+}
+
+function notifyDesktop(m) {
+  if (Notification.permission !== "granted") return;
+  if (m.alert) {
+    new Notification(`${SEVERITY_ICON[m.alert.severity] ?? ""} ${m.alert.title}`, {
+      body: m.text,
+      tag: m.id,
+      requireInteraction: m.alert.severity === "critical",
+    });
+    return;
+  }
+  const title = state.current.kind === "dm" ? m.userName : `#${state.current.name}`;
+  new Notification(title, { body: state.current.kind === "dm" ? m.text : `${m.userName}: ${m.text}`, tag: m.id });
+}
+
+// ---------- Alerts & integrations panel ----------
+function ago(ts) {
+  if (!ts) return "never";
+  const s = Math.round((Date.now() - ts) / 1000);
+  if (s < 60) return `${s}s ago`;
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  return new Date(ts).toLocaleDateString();
+}
+
+function listItem(children, onDelete) {
+  const li = document.createElement("li");
+  li.append(...children);
+  if (onDelete) {
+    const del = document.createElement("button");
+    del.textContent = "Delete";
+    del.onclick = onDelete;
+    li.append(del);
+  }
+  return li;
+}
+
+function span(text, cls) {
+  const s = document.createElement("span");
+  if (cls) s.className = cls;
+  s.textContent = text;
+  return s;
+}
+
+async function loadSettings() {
+  const id = state.current.id;
+  const [{ monitors }, { webhooks }, { heartbeats }] = await Promise.all([
+    api(`/api/channels/${id}/monitors`),
+    api(`/api/channels/${id}/webhooks`),
+    api(`/api/channels/${id}/heartbeats`),
+  ]);
+  $("heartbeat-list").replaceChildren(
+    ...heartbeats.map((hb) => {
+      const detail = {
+        new: "waiting for first check-in",
+        up: `on time · last check-in ${ago(hb.lastPing)}`,
+        late: `LATE · last check-in ${ago(hb.lastPing)}`,
+        failed: `FAILED ${ago(hb.lastPing)}${hb.lastMessage ? ` · ${hb.lastMessage.slice(0, 60)}` : ""}`,
+      }[hb.status];
+      return listItem(
+        [span("", `dot ${hb.status}`), span(`${hb.name} — every ${duration(hb.periodSec)}`, "grow"), span(detail, "muted small")],
+        async () => {
+          if (!(await ui.confirm(`Delete heartbeat "${hb.name}"?`, "The job's URL will stop working.", { submit: "Delete", danger: true }))) return;
+          await api(`/api/heartbeats/${hb.id}`, { method: "DELETE" });
+          loadSettings();
+        },
+      );
+    }),
+  );
+  $("monitor-list").replaceChildren(
+    ...monitors.map((mon) => {
+      const dot = span("", `dot ${mon.status}`);
+      const detail =
+        mon.status === "down"
+          ? `DOWN · ${mon.lastError ?? ""}`
+          : mon.status === "up"
+            ? `up · ${mon.lastLatency} ms · checked ${ago(mon.lastChecked)}`
+            : "waiting for first check";
+      return listItem([dot, span(`${mon.name} — ${mon.url}`, "grow"), span(detail, "muted small")], async () => {
+        if (!(await ui.confirm(`Delete monitor "${mon.name}"?`, "It stops being checked right away.", { submit: "Delete", danger: true }))) return;
+        await api(`/api/monitors/${mon.id}`, { method: "DELETE" });
+        loadSettings();
+      });
+    }),
+  );
+  $("webhook-list").replaceChildren(
+    ...webhooks.map((h) =>
+      listItem([span(h.name, "grow"), span(`last used ${ago(h.lastUsed)}`, "muted small")], async () => {
+        if (!(await ui.confirm(`Delete webhook "${h.name}"?`, "Systems using its URL will stop being able to post.", { submit: "Delete", danger: true }))) return;
+        await api(`/api/webhooks/${h.id}`, { method: "DELETE" });
+        loadSettings();
+      }),
+    ),
+  );
+}
+
+$("channel-settings").onclick = async () => {
+  const ch = state.channels.find((c) => c.id === state.current.id) || state.current;
+  $("settings-title").textContent = `#${ch.name} · Alerts & integrations`;
+  $("notify-all").checked = ch.notify === "all";
+  $("new-hook").classList.add("hidden");
+  $("new-heartbeat").classList.add("hidden");
+  $("heartbeat-error").textContent = "";
+  $("monitor-error").textContent = "";
+  $("test-alert-status").textContent = "";
+  const admin = state.role === "owner" || state.role === "admin";
+  $("settings-dialog").classList.toggle("readonly", !admin);
+  $("readonly-note").classList.toggle("hidden", admin);
+  $("notify-all").disabled = !admin;
+  $("settings-dialog").showModal();
+  try {
+    await loadSettings();
+  } catch (err) {
+    $("monitor-error").textContent = err.message;
+  }
+};
+$("settings-close").onclick = () => $("settings-dialog").close();
+
+$("notify-all").onchange = async (e) => {
+  await api(`/api/channels/${state.current.id}/settings`, {
+    method: "POST",
+    json: { notify: e.target.checked ? "all" : "mentions" },
+  });
+  await loadChannels();
+};
+
+$("monitor-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const form = e.target;
+  const btn = form.querySelector("button");
+  $("monitor-error").textContent = "";
+  btn.disabled = true;
+  btn.textContent = "Checking…";
+  try {
+    const { firstCheck } = await api(`/api/channels/${state.current.id}/monitors`, {
+      method: "POST",
+      json: Object.fromEntries(new FormData(form)),
+    });
+    form.reset();
+    if (!firstCheck.ok) $("monitor-error").textContent = `Added, but the first check failed: ${firstCheck.error}`;
+    await loadSettings();
+  } catch (err) {
+    $("monitor-error").textContent = err.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Add monitor";
+  }
+};
+
+$("webhook-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const form = e.target;
+  const { url } = await api(`/api/channels/${state.current.id}/webhooks`, {
+    method: "POST",
+    json: Object.fromEntries(new FormData(form)),
+  });
+  form.reset();
+  state.newHookUrl = url;
+  // One line, so it can't be broken by line wrapping when copied into a terminal.
+  state.newHookCurl = `curl -X POST '${url}' -H 'Content-Type: application/json' -d '{"title":"Test alert","text":"Sent from the terminal","severity":"critical"}'`;
+  $("new-hook-url").textContent = url;
+  $("new-hook-example").textContent = `Test command (use "Copy test command" rather than selecting it):\n${state.newHookCurl}`;
+  $("hook-status").textContent = "";
+  $("new-hook").classList.remove("hidden");
+  await loadSettings();
+};
+
+async function copyText(text, statusEl) {
+  try {
+    await navigator.clipboard.writeText(text);
+    statusEl.textContent = "Copied";
+    statusEl.className = "small ok";
+  } catch {
+    statusEl.textContent = "Couldn't copy; select the text above instead";
+    statusEl.className = "small error";
+  }
+}
+$("copy-hook-url").onclick = () => copyText(state.newHookUrl, $("hook-status"));
+$("copy-hook-curl").onclick = () => copyText(state.newHookCurl, $("hook-status"));
+$("send-hook-test").onclick = async () => {
+  const res = await fetch(state.newHookUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title: "Test alert", text: "Sent through the new webhook", severity: "critical" }),
+  });
+  $("hook-status").textContent = res.ok ? "Sent. Check the channel and your phone." : `Failed (${res.status})`;
+  $("hook-status").className = res.ok ? "small ok" : "small error";
+  loadSettings();
+};
+
+function duration(sec) {
+  if (sec % 604800 === 0) return `${sec / 604800} week${sec === 604800 ? "" : "s"}`;
+  if (sec % 86400 === 0) return `${sec / 86400} day${sec === 86400 ? "" : "s"}`;
+  if (sec % 3600 === 0) return `${sec / 3600} h`;
+  return `${Math.round(sec / 60)} min`;
+}
+
+// A crontab schedule matching the chosen period, for the example line.
+function cronFor(sec) {
+  return (
+    { 300: "*/5 * * * *", 900: "*/15 * * * *", 1800: "*/30 * * * *", 3600: "0 * * * *", 21600: "0 */6 * * *", 43200: "0 */12 * * *", 86400: "0 3 * * *", 604800: "0 3 * * 0" }[sec] ||
+    "0 3 * * *"
+  );
+}
+
+$("heartbeat-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const form = e.target;
+  const f = new FormData(form);
+  $("heartbeat-error").textContent = "";
+  try {
+    const periodSec = Number(f.get("periodSec"));
+    const { url } = await api(`/api/channels/${state.current.id}/heartbeats`, {
+      method: "POST",
+      json: { name: f.get("name"), periodSec, graceSec: Number(f.get("graceSec")) },
+    });
+    form.reset();
+    state.newBeatUrl = url;
+    // Ping on success, report failure otherwise (the job's error output is sent along).
+    state.newBeatCron = `${cronFor(periodSec)} if /path/to/your-job.sh > /tmp/job.log 2>&1; then curl -fsS -m 10 --retry 3 '${url}'; else curl -fsS -m 10 --retry 3 --data-binary @/tmp/job.log '${url}/fail'; fi`;
+    $("new-heartbeat-url").textContent = url;
+    $("new-heartbeat-example").textContent =
+      `When the job succeeds, call:\n  curl -fsS -m 10 --retry 3 '${url}'\n\n` +
+      `To report a failure right away (optional), call:\n  curl -fsS -m 10 --retry 3 --data-binary 'what went wrong' '${url}/fail'\n\n` +
+      `Crontab example (use "Copy cron example"):\n${state.newBeatCron}`;
+    $("heartbeat-status").textContent = "";
+    $("new-heartbeat").classList.remove("hidden");
+    await loadSettings();
+  } catch (err) {
+    $("heartbeat-error").textContent = err.message;
+  }
+};
+$("copy-heartbeat-url").onclick = () => copyText(state.newBeatUrl, $("heartbeat-status"));
+$("copy-heartbeat-cron").onclick = () => copyText(state.newBeatCron, $("heartbeat-status"));
+$("send-heartbeat-ping").onclick = async () => {
+  const res = await fetch(state.newBeatUrl, { method: "POST" });
+  $("heartbeat-status").textContent = res.ok ? "Ping received. It now shows as on time." : `Failed (${res.status})`;
+  $("heartbeat-status").className = res.ok ? "small ok" : "small error";
+  loadSettings();
+};
+
+$("test-alert").onclick = async () => {
+  const status = $("test-alert-status");
+  status.textContent = "Sending…";
+  status.className = "small muted";
+  try {
+    const r = await api(`/api/channels/${state.current.id}/test-alert`, { method: "POST" });
+    status.textContent = `Sent. ${r.devices} phone${r.devices === 1 ? "" : "s"} registered in this channel.`;
+    status.className = "small ok";
+  } catch (err) {
+    status.textContent = err.message;
+    status.className = "small error";
+  }
+};
+
+// ---------- People & invites ----------
+const ROLE_LABEL = { owner: "Owner", admin: "Admin", member: "Member" };
+
+async function loadPeople() {
+  const ws = state.workspaces.find((w) => w.id === state.workspaceId);
+  const admin = state.role === "owner" || state.role === "admin";
+  const owner = state.role === "owner";
+  $("people-title").textContent = `People in ${ws?.name ?? "this workspace"}`;
+  $("people-dialog").classList.toggle("is-admin", admin);
+  $("people-dialog").classList.toggle("is-owner", owner);
+  $("member-error").textContent = "";
+
+  const { members } = await api(`/api/workspaces/${state.workspaceId}/members`);
+  $("member-list").replaceChildren(
+    ...members.map((p) => {
+      const li = document.createElement("li");
+      li.append(span(p.id === state.user.id ? `${p.name} (you)` : p.name, "grow"));
+      if (p.email) li.append(span(p.email, "muted small"));
+      // Owners can set any role; admins can only remove members. Your own role is changed by another owner.
+      const canEdit = p.id !== state.user.id && (owner || (admin && p.role === "member"));
+      if (canEdit && owner) {
+        const sel = document.createElement("select");
+        for (const r of ["member", "admin", "owner"]) {
+          const o = document.createElement("option");
+          o.value = r;
+          o.textContent = ROLE_LABEL[r];
+          sel.append(o);
+        }
+        sel.value = p.role;
+        sel.onchange = async () => {
+          try {
+            await api(`/api/workspaces/${state.workspaceId}/members/${p.id}`, { method: "POST", json: { role: sel.value } });
+          } catch (err) {
+            $("member-error").textContent = err.message;
+          }
+          loadPeople();
+        };
+        li.append(sel);
+      } else {
+        li.append(span(ROLE_LABEL[p.role], "role-badge"));
+      }
+      if (canEdit) {
+        const del = document.createElement("button");
+        del.textContent = "Remove";
+        del.onclick = async () => {
+          if (!(await ui.confirm(`Remove ${p.name}?`, "They lose access to this workspace's channels right away. Their messages stay.", { submit: "Remove", danger: true }))) return;
+          try {
+            await api(`/api/workspaces/${state.workspaceId}/members/${p.id}`, { method: "DELETE" });
+          } catch (err) {
+            $("member-error").textContent = err.message;
+          }
+          loadPeople();
+        };
+        li.append(del);
+      }
+      return li;
+    }),
+  );
+
+  if (!admin) return;
+  const { invites } = await api(`/api/workspaces/${state.workspaceId}/invites`);
+  $("invite-list").replaceChildren(
+    ...(invites.length
+      ? invites.map((i) =>
+          listItem(
+            [
+              span(`${ROLE_LABEL[i.role]} invite`, "grow"),
+              span(`used ${i.uses}/${i.maxUses} · expires ${new Date(i.expiresAt).toLocaleDateString()} · by ${i.createdBy ?? "?"}`, "muted small"),
+            ],
+            async () => {
+              if (!(await ui.confirm("Revoke this invite link?", "Nobody can use it after this.", { submit: "Revoke", danger: true }))) return;
+              await api(`/api/invites/${i.id}`, { method: "DELETE" });
+              loadPeople();
+            },
+          ),
+        )
+      : [listItem([span("No open invite links", "muted small")])]),
+  );
+  $("invite-list").querySelectorAll("li > button").forEach((b) => (b.textContent = "Revoke"));
+}
+
+$("open-people").onclick = async () => {
+  $("new-invite").classList.add("hidden");
+  $("invite-error").textContent = "";
+  $("people-dialog").showModal();
+  try {
+    await loadPeople();
+  } catch (err) {
+    $("member-error").textContent = err.message;
+  }
+};
+$("people-close").onclick = () => $("people-dialog").close();
+
+$("invite-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  $("invite-error").textContent = "";
+  try {
+    const { url } = await api(`/api/workspaces/${state.workspaceId}/invites`, {
+      method: "POST",
+      json: { role: f.get("role"), maxUses: Number(f.get("maxUses")), expiresInDays: Number(f.get("expiresInDays")) },
+    });
+    state.newInviteUrl = url;
+    $("new-invite-url").textContent = url;
+    $("invite-status").textContent = "";
+    $("new-invite").classList.remove("hidden");
+    loadPeople();
+  } catch (err) {
+    $("invite-error").textContent = err.message;
+  }
+};
+$("copy-invite-url").onclick = () => copyText(state.newInviteUrl, $("invite-status"));
+
+$("leave-workspace").onclick = async () => {
+  if (!(await ui.confirm("Leave this workspace?", "You'll need a new invite to come back.", { submit: "Leave", danger: true }))) return;
+  try {
+    await api(`/api/workspaces/${state.workspaceId}/members/${state.user.id}`, { method: "DELETE" });
+    $("people-dialog").close();
+    localStorage.removeItem("workspaceId");
+    location.reload();
+  } catch (err) {
+    $("member-error").textContent = err.message;
+  }
+};
+
+// ---------- Signed-in devices ----------
+async function loadSessions() {
+  const { sessions } = await api("/api/auth/sessions");
+  $("session-list").replaceChildren(
+    ...sessions.map((x) => {
+      const items = [
+        span(`${x.device ?? "Unknown device"}${x.current ? " (this browser)" : ""}`, "grow"),
+        span(`signed in ${new Date(x.createdAt).toLocaleDateString()} · last used ${ago(x.lastUsed)}`, "muted small"),
+      ];
+      const li = listItem(
+        items,
+        x.current
+          ? null
+          : async () => {
+              await api(`/api/auth/sessions/${x.id}`, { method: "DELETE" });
+              loadSessions();
+            },
+      );
+      li.querySelector("button")?.replaceChildren("Sign out");
+      return li;
+    }),
+  );
+}
+$("open-sessions").onclick = async () => {
+  $("sessions-status").textContent = "";
+  $("sessions-dialog").showModal();
+  await loadSessions();
+};
+$("sessions-close").onclick = () => $("sessions-dialog").close();
+$("revoke-others").onclick = async () => {
+  const { revoked } = await api("/api/auth/sessions/revoke-others", { method: "POST" });
+  $("sessions-status").textContent = `Signed out ${revoked} other session${revoked === 1 ? "" : "s"}.`;
+  loadSessions();
+};
+
+// ---------- Composer ----------
+const input = $("input");
+let lastTypingSent = 0;
+function updateSend() {
+  $("send").disabled = !input.value.trim() && !state.pendingFile;
+}
+input.addEventListener("input", () => {
+  input.style.height = "auto";
+  input.style.height = `${input.scrollHeight}px`;
+  updateSend();
+  if (Date.now() - lastTypingSent > 2000 && state.ws?.readyState === 1) {
+    state.ws.send(JSON.stringify({ type: "typing" }));
+    lastTypingSent = Date.now();
+  }
+});
+input.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    $("composer").requestSubmit();
+  }
+});
+
+$("file-input").onchange = async (e) => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file || !state.current) return;
+  const pending = $("pending-file");
+  pending.classList.remove("hidden");
+  pending.textContent = `Uploading ${file.name}…`;
+  try {
+    const form = new FormData();
+    form.append("file", file);
+    const { attachment } = await api(`/api/channels/${state.current.id}/files`, { method: "POST", body: form });
+    state.pendingFile = attachment;
+    pending.textContent = `📎 ${attachment.name} · will be sent with your message`;
+    updateSend();
+    input.focus();
+  } catch (err) {
+    pending.classList.add("hidden");
+    ui.toast(`Upload failed: ${err.message}`, "error");
+  }
+};
+
+$("composer").onsubmit = (e) => {
+  e.preventDefault();
+  const text = input.value.trim();
+  if (!text && !state.pendingFile) return;
+  if (state.ws?.readyState !== 1) return ui.toast("Not connected yet. Try again in a moment.", "error");
+  state.ws.send(JSON.stringify({ type: "send", text, attachment: state.pendingFile }));
+  input.value = "";
+  input.style.height = "auto";
+  state.pendingFile = null;
+  $("pending-file").classList.add("hidden");
+  updateSend();
+};
+
+// ---------- Boot ----------
+async function start() {
+  if (!state.token) return showAuth();
+  $("auth").classList.add("hidden");
+  $("app").classList.remove("hidden");
+  $("me-name").textContent = state.user.name;
+  $("me-avatar").textContent = initials(state.user.name);
+  $("me-avatar").style.background = colorFor(state.user.name);
+  if ("Notification" in window && Notification.permission === "default") Notification.requestPermission();
+  const invite = inviteFromUrl();
+  if (invite) {
+    // Signed in already and opened an invite link: join that workspace.
+    clearInviteFromUrl();
+    try {
+      await acceptInvite(invite);
+      return;
+    } catch (err) {
+      ui.toast(err.message, "error");
+    }
+  }
+  await loadWorkspaces();
+  if (!state.workspaceId) {
+    $("channel-title").textContent = "You're not in a workspace. Use the menu at the top left to join one with an invite link.";
+    return;
+  }
+  await switchWorkspace(state.workspaceId);
+}
+start();

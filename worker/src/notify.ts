@@ -1,0 +1,193 @@
+import type { Env, NotifyJob, Severity } from "./types";
+
+const EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send";
+
+interface ExpoPushMessage {
+  to: string;
+  title: string;
+  body: string;
+  sound: "default";
+  data: Record<string, string>;
+  channelId?: string; // Android notification channel ("messages" or "alerts")
+  priority?: "default" | "normal" | "high";
+  interruptionLevel?: "active" | "time-sensitive"; // iOS: time-sensitive breaks through Focus modes
+  categoryId?: string; // "alert" shows the Acknowledge button on the notification
+}
+
+const REMIND_EVERY_MS = 5 * 60 * 1000;
+const MAX_REMINDERS = 12; // one hour of nagging, then it stays in the channel unacknowledged
+
+const SEVERITY_ICON: Record<Severity, string> = {
+  critical: "🔴",
+  warning: "🟠",
+  info: "🔵",
+  resolved: "✅",
+};
+
+/**
+ * Decides who gets a push for a message:
+ *  - Alerts (from webhooks and monitors): every member, in any channel.
+ *  - Alert channels (notify = 'all'): every member, for every message.
+ *  - DMs: the other person.
+ *  - Other channels: people @mentioned by name, or everyone on @channel / @here.
+ * The author is always skipped. People with the channel open right now are skipped too,
+ * except for alerts: those always reach the phone, even if the web app is open on a desk.
+ */
+async function recipientsFor(env: Env, job: NotifyJob): Promise<string[]> {
+  const [{ results: members }, channel] = await Promise.all([
+    env.DB.prepare(`SELECT u.id, u.name FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.channel_id = ?`)
+      .bind(job.channelId)
+      .all<{ id: string; name: string }>(),
+    env.DB.prepare(`SELECT notify FROM channels WHERE id = ?`).bind(job.channelId).first<{ notify: string }>(),
+  ]);
+
+  const isAlert = !!job.message.alert;
+  const notifyAll = channel?.notify === "all";
+  const text = job.message.text.toLowerCase();
+  const everyone = /(^|\s)@(channel|here|everyone)\b/.test(text);
+  const skip = new Set([job.message.userId, ...(isAlert ? [] : job.onlineUserIds)]);
+
+  return members
+    .filter((m) => !skip.has(m.id))
+    .filter((m) => {
+      if (isAlert || notifyAll || job.channelKind === "dm" || everyone) return true;
+      const handle = m.name.toLowerCase().replace(/\s+/g, "");
+      return text.includes(`@${handle}`);
+    })
+    .map((m) => m.id);
+}
+
+async function sendExpoPushes(env: Env, messages: ExpoPushMessage[]): Promise<void> {
+  // Expo accepts up to 100 messages per request.
+  for (let i = 0; i < messages.length; i += 100) {
+    const chunk = messages.slice(i, i + 100);
+    const res = await fetch(EXPO_PUSH_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(chunk),
+    });
+    if (!res.ok) throw new Error(`Expo push failed: ${res.status} ${await res.text()}`);
+
+    // Remove tokens for uninstalled apps so we stop sending to them.
+    const { data } = (await res.json()) as {
+      data: { status: "ok" | "error"; details?: { error?: string } }[];
+    };
+    data.forEach((ticket, idx) => {
+      if (ticket.status === "error") console.error("Expo push error", chunk[idx].to.slice(0, 30), JSON.stringify(ticket));
+    });
+    const dead = data
+      .map((ticket, idx) => (ticket.details?.error === "DeviceNotRegistered" ? chunk[idx].to : null))
+      .filter((t): t is string => t !== null);
+    if (dead.length) {
+      await env.DB.prepare(`DELETE FROM push_tokens WHERE token IN (${dead.map(() => "?").join(",")})`)
+        .bind(...dead)
+        .run();
+    }
+  }
+}
+
+export async function handleNotifyBatch(batch: MessageBatch<NotifyJob>, env: Env): Promise<void> {
+  for (const msg of batch.messages) {
+    const job = msg.body;
+    try {
+      const userIds = await recipientsFor(env, job);
+      if (!userIds.length) {
+        msg.ack();
+        continue;
+      }
+
+      const { results: tokens } = await env.DB.prepare(
+        `SELECT token FROM push_tokens WHERE user_id IN (${userIds.map(() => "?").join(",")})`,
+      )
+        .bind(...userIds)
+        .all<{ token: string }>();
+
+      const alert = job.message.alert;
+      let push: Omit<ExpoPushMessage, "to">;
+      if (alert) {
+        const urgent = alert.severity === "critical" || alert.severity === "warning";
+        const prefix = job.reminder ? `Reminder ${job.reminder}: ` : "";
+        push = {
+          title: `${prefix}${SEVERITY_ICON[alert.severity]} ${alert.title}`.slice(0, 200),
+          body: (job.message.text || `#${job.channelName} · ${alert.source}`).slice(0, 240),
+          sound: "default",
+          channelId: urgent ? "alerts" : "messages",
+          priority: urgent ? "high" : "default",
+          interruptionLevel: alert.severity === "critical" ? "time-sensitive" : "active",
+          categoryId: urgent ? "alert" : undefined,
+          data: { channelId: job.channelId, messageId: job.message.id, severity: alert.severity },
+        };
+      } else {
+        push = {
+          title: job.channelKind === "dm" ? job.message.userName : `#${job.channelName}`,
+          body: (job.channelKind === "dm"
+            ? job.message.text || "Sent a file"
+            : `${job.message.userName}: ${job.message.text || "sent a file"}`
+          ).slice(0, 180),
+          sound: "default",
+          channelId: "messages",
+          data: { channelId: job.channelId, messageId: job.message.id },
+        };
+      }
+
+      await sendExpoPushes(env, tokens.map((t) => ({ to: t.token, ...push })));
+      msg.ack();
+    } catch (err) {
+      console.error("Notification failed, will retry", err);
+      msg.retry({ delaySeconds: 10 });
+    }
+  }
+}
+
+/**
+ * Runs every minute: critical alerts nobody has acknowledged get pushed again every 5 minutes,
+ * up to MAX_REMINDERS times. Acknowledging (or a RESOLVED alert from the same source) stops it.
+ */
+export async function runReminders(env: Env, now = Date.now()): Promise<void> {
+  const { results } = await env.DB.prepare(
+    `SELECT p.message_id, p.channel_id, p.source_id, p.alert_key, p.title, p.text, p.source_name, p.created_at, p.repeats,
+            c.name AS channel_name, c.kind AS channel_kind
+     FROM pending_alerts p JOIN channels c ON c.id = p.channel_id
+     WHERE p.acked_at IS NULL AND p.last_notified <= ? AND p.repeats < ?
+     ORDER BY p.created_at LIMIT 50`,
+  )
+    .bind(now - REMIND_EVERY_MS, MAX_REMINDERS)
+    .all<{
+      message_id: string;
+      channel_id: string;
+      source_id: string;
+      alert_key: string | null;
+      title: string;
+      text: string;
+      source_name: string;
+      created_at: number;
+      repeats: number;
+      channel_name: string;
+      channel_kind: NotifyJob["channelKind"];
+    }>();
+
+  for (const p of results) {
+    const reminder = p.repeats + 1;
+    const job: NotifyJob = {
+      channelId: p.channel_id,
+      channelName: p.channel_name,
+      channelKind: p.channel_kind,
+      onlineUserIds: [],
+      reminder,
+      message: {
+        id: p.message_id, // same id, so acknowledging from the reminder acks the original alert
+        channelId: p.channel_id,
+        userId: p.source_id,
+        userName: p.source_name,
+        text: `Not acknowledged yet. ${p.text}`.trim(),
+        attachment: null,
+        alert: { severity: "critical", title: p.title, source: p.source_name, key: p.alert_key },
+        createdAt: p.created_at,
+      },
+    };
+    await env.DB.prepare(`UPDATE pending_alerts SET repeats = ?, last_notified = ? WHERE message_id = ? AND acked_at IS NULL`)
+      .bind(reminder, now, p.message_id)
+      .run();
+    await env.NOTIFY_QUEUE.send(job);
+  }
+}

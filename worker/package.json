@@ -1,0 +1,25 @@
+{
+  "name": "teamchat-worker",
+  "license": "AGPL-3.0-only",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply teamchat --local",
+    "db:migrate:remote": "wrangler d1 migrations apply teamchat --remote",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run test:unit && npm run test:integration",
+    "test:unit": "node --import tsx --test test/unit/*.test.ts",
+    "test:integration": "node --test --test-concurrency=1 test/*.test.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.12.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261123.1",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.0",
+    "wrangler": "^4.166.0"
+  }
+}
