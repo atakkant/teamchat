@@ -687,6 +687,10 @@ async function loadImage(img, key) {
 }
 
 // Opening a file uses a five-minute signed link for that one file.
+// Must match INLINE_FILE_TYPES in worker/src/index.ts: the server sends every other type as a
+// download, so an <img> for it would show up broken (SVG, HEIC, ...).
+const PREVIEW_IMAGE_TYPES = /^image\/(png|jpeg|gif|webp)(;|$)/;
+
 async function openFile(key) {
   const tab = window.open("", "_blank");
   try {
@@ -787,7 +791,7 @@ function renderMessage(m, cont = false) {
       e.preventDefault();
       openFile(m.attachment.key);
     };
-    if (m.attachment.contentType.startsWith("image/")) {
+    if (PREVIEW_IMAGE_TYPES.test(m.attachment.contentType)) {
       const img = document.createElement("img");
       img.alt = m.attachment.name;
       loadImage(img, m.attachment.key);

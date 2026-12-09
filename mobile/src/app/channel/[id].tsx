@@ -345,7 +345,7 @@ const MessageRow = memo(function MessageRow({ m, t, token, onAcked, cont }: { m:
         )}
         {m.attachment && (
           <Pressable onPress={() => openAttachment(m.attachment!)} style={[styles.file, { borderColor: t.border, backgroundColor: t.bgSoft }]}>
-            {m.attachment.contentType.startsWith("image/") ? (
+            {PREVIEW_IMAGE_TYPES.test(m.attachment.contentType) ? (
               <Image source={fileSource(m.attachment.key, token)} style={styles.image} resizeMode="cover" />
             ) : (
               <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
@@ -366,6 +366,10 @@ const MessageRow = memo(function MessageRow({ m, t, token, onAcked, cont }: { m:
     </View>
   );
 });
+
+// Must match INLINE_FILE_TYPES in worker/src/index.ts: the server sends every other type as a
+// download, so it can't be shown as an image (SVG, HEIC, ...).
+const PREVIEW_IMAGE_TYPES = /^image\/(png|jpeg|gif|webp)(;|$)/;
 
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;

@@ -189,7 +189,9 @@ Then create the first account straight away: it becomes the owner of the server.
 
 - **With `SETUP_TOKEN` set** (recommended), only someone who has the code can create that
   account. Open `https://<your-worker>/#invite=<SETUP_TOKEN>` (or paste that link into the app)
-  and sign up. Until then the server looks like any other invite-only server, so nobody scanning
+  and sign up. Use at least 20 characters of letters, digits, `-` or `_` (`openssl rand -hex 24`
+  is fine; base64 output is not, because of `+`, `/` and `=`), or the setup banner shows an
+  error. Until then the server looks like any other invite-only server, so nobody scanning
   for new deployments can tell it hasn't been claimed. The code stops working once the first
   account exists, and you can delete the secret afterwards.
 - **Without it**, whoever signs up first becomes the owner, so do it right after deploying.
