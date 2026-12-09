@@ -200,6 +200,14 @@ function cleanWorkspaceName(name: string): string {
   return n;
 }
 
+/** ALLOW_WORKSPACE_CREATION=false stops members creating their own workspaces on this server. */
+function workspaceCreationAllowed(env: Env): boolean {
+  return (env.ALLOW_WORKSPACE_CREATION ?? "true").trim().toLowerCase() !== "false";
+}
+
+/** Uploaded files with these types open in the browser; any other file is sent as a download. */
+const INLINE_FILE_TYPES = /^(image\/(png|jpeg|gif|webp)|text\/plain)(;|$)/;
+
 function fileKeyPath(key: string): string {
   return key.split("/").map(encodeURIComponent).join("/");
 }
@@ -223,6 +231,12 @@ async function consumeInvite(env: Env, code: string): Promise<InviteRow | null> 
     .first<InviteRow>();
 }
 
+/** True if `code` is the SETUP_TOKEN secret. Hashing both sides first keeps the comparison constant-time. */
+async function isSetupToken(env: Env, code: string | undefined): Promise<boolean> {
+  if (!env.SETUP_TOKEN || !code) return false;
+  return (await sha256Hex(code.trim())) === (await sha256Hex(env.SETUP_TOKEN.trim()));
+}
+
 async function refundInvite(env: Env, id: string) {
   await env.DB.prepare(`UPDATE invites SET uses = uses - 1 WHERE id = ? AND uses > 0`).bind(id).run();
 }
@@ -242,7 +256,9 @@ async function route(req: Request, env: Env): Promise<Response> {
   if (path === "/api/auth/config" && method === "GET") {
     const any = await env.DB.prepare(`SELECT 1 FROM users LIMIT 1`).first();
     // "first-user": nobody has signed up yet, so the first account becomes the owner. Otherwise an invite is needed.
-    return json({ signup: any ? "invite" : "first-user" });
+    // With SETUP_TOKEN set, the first account needs that code as its invite, so this reports "invite" either way
+    // and doesn't tell anyone that the server is still unclaimed.
+    return json({ signup: any || env.SETUP_TOKEN ? "invite" : "first-user" });
   }
 
   if (path === "/api/auth/signup" && method === "POST") {
@@ -258,13 +274,15 @@ async function route(req: Request, env: Env): Promise<Response> {
 
     // The very first account (empty database) becomes the owner of the default workspace.
     // The INSERT ... WHERE NOT EXISTS makes this race-free: only one request can be first.
-    const first = await env.DB.prepare(
+    // If SETUP_TOKEN is set, only someone who has it can be first.
+    const mayBeFirst = !env.SETUP_TOKEN || (await isSetupToken(env, invite));
+    const first = mayBeFirst && await env.DB.prepare(
       `INSERT INTO users (id, email, name, password_hash, created_at)
        SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM users)`,
     )
       .bind(id, cleanEmail, displayName, hash, now)
       .run();
-    if (first.meta.changes) {
+    if (first && first.meta.changes) {
       await env.DB.batch([
         env.DB.prepare(`UPDATE workspaces SET created_by = ? WHERE id = ?`).bind(id, DEFAULT_WORKSPACE),
         env.DB.prepare(`INSERT OR IGNORE INTO workspace_members (workspace_id, user_id, role, joined_at) VALUES (?, ?, 'owner', ?)`).bind(
@@ -317,7 +335,14 @@ async function route(req: Request, env: Env): Promise<Response> {
     )
       .bind(await sha256Hex(m[1]), Date.now())
       .first();
-    if (!inv) throw new HttpError(404, "This invite link is invalid, expired or already used");
+    if (!inv) {
+      // The setup link (#invite=SETUP_TOKEN) works until the first account exists.
+      if ((await isSetupToken(env, m[1])) && !(await env.DB.prepare(`SELECT 1 FROM users LIMIT 1`).first())) {
+        const ws = await env.DB.prepare(`SELECT name FROM workspaces WHERE id = ?`).bind(DEFAULT_WORKSPACE).first<{ name: string }>();
+        return json({ invite: { workspace: ws?.name ?? "TeamChat", role: "owner", expiresAt: null } });
+      }
+      throw new HttpError(404, "This invite link is invalid, expired or already used");
+    }
     return json({ invite: inv });
   }
 
@@ -384,8 +409,16 @@ async function route(req: Request, env: Env): Promise<Response> {
     if (!obj) throw new HttpError(404, "File not found");
     const headers = new Headers();
     obj.writeHttpMetadata(headers);
+    // Files are served from the app's own origin, so a member could upload HTML or SVG with a script in it.
+    // Only common image formats and plain text open in the browser; everything else downloads. The CSP
+    // sandbox stops scripts in any file that is opened anyway.
+    const type = (obj.httpMetadata?.contentType ?? "").toLowerCase();
+    const inline = INLINE_FILE_TYPES.test(type);
+    if (!inline) headers.set("Content-Type", "application/octet-stream");
+    else if (type.startsWith("text/plain")) headers.set("Content-Type", "text/plain; charset=utf-8");
+    headers.set("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self'; style-src 'unsafe-inline'");
     headers.set("Cache-Control", "private, max-age=300");
-    headers.set("Content-Disposition", `inline; filename="${key.split("/").pop()}"`);
+    headers.set("Content-Disposition", `${inline ? "inline" : "attachment"}; filename="${key.split("/").pop()}"`);
     headers.set("X-Content-Type-Options", "nosniff");
     return new Response(obj.body, { headers });
   }
@@ -431,10 +464,11 @@ async function route(req: Request, env: Env): Promise<Response> {
     )
       .bind(me.sub)
       .all();
-    return json({ workspaces: results });
+    return json({ workspaces: results, canCreateWorkspaces: workspaceCreationAllowed(env) });
   }
 
   if (path === "/api/workspaces" && method === "POST") {
+    if (!workspaceCreationAllowed(env)) throw new HttpError(403, "Creating workspaces is turned off on this server");
     await limit(env, `ws-create:${me.sub}`, 5, 86400_000, "You can create 5 workspaces a day");
     const { name } = await body<{ name: string }>(req);
     const wsName = cleanWorkspaceName(name);

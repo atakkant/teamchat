@@ -119,8 +119,8 @@ Treat a webhook URL like a password: anyone who has it can post to the channel. 
 
 ## Workspaces, roles and invites
 
-- **Sign-up is invite-only.** On a new deployment, the first account becomes the owner of the first workspace. After that, nobody can sign up without an invite link. A workspace admin creates one under **People & invites** (role, how many uses, and expiry; default: one use, 7 days). Links look like `https://…/#invite=CODE`. The code is in the `#` part, which browsers never send to servers, and only its hash is stored. Invites can be revoked.
-- **Several teams on one deployment.** Each workspace has its own channels, `#general`, people and DMs. People only see the members of workspaces they're in. Anyone can create a new workspace (the top-left menu on the web, or tap the title in the app) and becomes its owner. Someone with an account joins another workspace by opening its invite link while signed in, or pasting it into the app.
+- **Sign-up is invite-only.** On a new deployment, the first account becomes the owner of the first workspace (with `SETUP_TOKEN` set, only if it signs up with that code). After that, nobody can sign up without an invite link. A workspace admin creates one under **People & invites** (role, how many uses, and expiry; default: one use, 7 days). Links look like `https://…/#invite=CODE`. The code is in the `#` part, which browsers never send to servers, and only its hash is stored. Invites can be revoked.
+- **Several teams on one deployment.** Each workspace has its own channels, `#general`, people and DMs. People only see the members of workspaces they're in. Anyone can create a new workspace (the top-left menu on the web) and becomes its owner, unless the server sets `ALLOW_WORKSPACE_CREATION` to `"false"`. Someone with an account joins another workspace by opening its invite link while signed in, or pasting it into the app.
 - **Roles** (per workspace):
 
   | | Member | Admin | Owner |
@@ -138,6 +138,8 @@ Treat a webhook URL like a password: anyone who has it can post to the channel. 
 - A sign-in creates a **session**: a random token whose hash is stored in D1. It ends after **14 days without use**, or 90 days after sign-in, whichever comes first. Signing out revokes it on the server.
 - **Signed-in devices** (web sidebar) lists your sessions. Sign out one device (a lost phone), or everywhere except the current one.
 - The token is only accepted in the `Authorization` header, never in a URL, so it can't end up in logs. WebSockets (which browsers can't add headers to) use a **one-minute ticket** from `POST /api/channels/:id/ws-ticket`, tied to that channel and session. Files are fetched with the header, or opened through a **five-minute signed link** for that one file (`POST /api/files/link`).
+- Uploaded files are served from the app's own domain, so they're treated as untrusted: only PNG, JPEG, GIF, WebP and plain text open in the browser, and everything else (HTML, SVG, PDF, …) downloads. Every file is also sent with a sandboxing Content-Security-Policy, so a script inside one can't run.
+- The web app is sent with a strict Content-Security-Policy (`worker/public/_headers`): only its own scripts run, and it can't be embedded in another site's frame.
 - Sign-in attempts are rate-limited (10 per 15 minutes per email, 30 per IP), as are sign-ups, invite lookups and webhook posts (120 a minute per webhook).
 
 ## Tests
@@ -177,15 +179,32 @@ npx wrangler r2 bucket create teamchat-files
 npx wrangler queues create teamchat-notify
 npm run db:migrate:remote
 npx wrangler secret put JWT_SECRET              # a long random string, e.g. from `openssl rand -base64 48`
+npx wrangler secret put SETUP_TOKEN             # recommended: e.g. from `openssl rand -hex 24`, see below
 npx wrangler secret put ANTHROPIC_API_KEY       # for @claude (optional)
 npx wrangler secret put GEMINI_API_KEY          # for @gemini (optional)
 npm run deploy
 ```
 
-Open the URL Wrangler prints and create the first account: it becomes the owner. Invite your
-team from **People & invites**.
+Then create the first account straight away: it becomes the owner of the server.
 
-- The model, effort level and AI quotas are set in `wrangler.jsonc` under `vars` (`AI_MODEL`, `AI_EFFORT`, `AI_LIMIT_*`).
+- **With `SETUP_TOKEN` set** (recommended), only someone who has the code can create that
+  account. Open `https://<your-worker>/#invite=<SETUP_TOKEN>` (or paste that link into the app)
+  and sign up. Until then the server looks like any other invite-only server, so nobody scanning
+  for new deployments can tell it hasn't been claimed. The code stops working once the first
+  account exists, and you can delete the secret afterwards.
+- **Without it**, whoever signs up first becomes the owner, so do it right after deploying.
+
+Invite your team from **People & invites**.
+
+Settings for self-hosters, under `vars` in `wrangler.jsonc`:
+
+- `AI_MODEL`, `AI_EFFORT` and `AI_LIMIT_*`: the Claude model, effort level and AI quotas. You pay
+  for the AI replies, so pick the model with that in mind: the default is Claude Opus, and a Sonnet
+  model costs about half as much. `AI_MODEL` takes any model ID from
+  [Anthropic's model list](https://docs.claude.com/en/docs/about-claude/models/overview).
+- `ALLOW_WORKSPACE_CREATION`: `"false"` stops members creating their own workspaces on your
+  server. You can still invite people to the existing ones.
+
 - To use your own domain, add a [custom domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) to the Worker.
 - **Updating:** pull the latest code, then run `npm run db:migrate:remote` and `npm run deploy`.
 

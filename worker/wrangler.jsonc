@@ -45,6 +45,8 @@
   "observability": { "enabled": true },
 
   "vars": {
+    // @claude: any model ID from https://docs.claude.com/en/docs/about-claude/models/overview
+    // (a Sonnet model costs about half as much as Opus)
     "AI_MODEL": "claude-opus-5-5",
     "AI_EFFORT": "medium",
     "AI_NAME": "Claude",
@@ -57,10 +59,13 @@
     "AI_LIMIT_PER_MINUTE": "5",
     "AI_LIMIT_PER_DAY": "50",
     "AI_LIMIT_CLAUDE_PER_DAY": "20",
-    "AI_LIMIT_WORKSPACE_PER_DAY": "300"
+    "AI_LIMIT_WORKSPACE_PER_DAY": "300",
+    // "false" stops members creating their own workspaces on this server.
+    "ALLOW_WORKSPACE_CREATION": "true"
   },
   "ai": { "binding": "AI" }
   // Secrets (set with `wrangler secret put`, or in .dev.vars locally):
   //   JWT_SECRET (signs one-minute WebSocket tickets and five-minute file links),
+  //   SETUP_TOKEN (optional: the code the first account must sign up with),
   //   ANTHROPIC_API_KEY, GEMINI_API_KEY
 }

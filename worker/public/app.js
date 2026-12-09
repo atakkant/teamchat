@@ -68,7 +68,10 @@ async function showAuth() {
     $("invite-input").value = invite;
     try {
       const { invite: info } = await api(`/api/invites/${invite}`);
-      $("invite-banner").textContent = `You're invited to join ${info.workspace} as ${info.role === "admin" ? "an admin" : "a member"}. Create an account, or sign in if you already have one.`;
+      $("invite-banner").textContent =
+        info.role === "owner"
+          ? `This is the setup link for ${info.workspace}. Create the first account: you'll own this TeamChat and invite your team.`
+          : `You're invited to join ${info.workspace} as ${info.role === "admin" ? "an admin" : "a member"}. Create an account, or sign in if you already have one.`;
     } catch (err) {
       $("invite-banner").textContent = err.message;
     }
@@ -256,8 +259,9 @@ $("me-menu").addEventListener("click", () => $("me-menu").classList.add("hidden"
 
 // ---------- Workspaces ----------
 async function loadWorkspaces() {
-  const { workspaces } = await api("/api/workspaces");
+  const { workspaces, canCreateWorkspaces } = await api("/api/workspaces");
   state.workspaces = workspaces;
+  state.canCreateWorkspaces = canCreateWorkspaces !== false;
   if (!workspaces.some((w) => w.id === state.workspaceId)) state.workspaceId = workspaces[0]?.id ?? null;
   renderWorkspaceMenu();
 }
@@ -290,7 +294,7 @@ function renderWorkspaceMenu() {
     ...items,
     document.createElement("hr"),
     item([svgIcon("i-users"), "Join with an invite link…"], joinWorkspaceDialog),
-    item([svgIcon("i-plus"), "Create a workspace…"], createWorkspaceDialog),
+    ...(state.canCreateWorkspaces ? [item([svgIcon("i-plus"), "Create a workspace…"], createWorkspaceDialog)] : []),
   );
 }
 
