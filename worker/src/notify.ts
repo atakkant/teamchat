@@ -25,6 +25,30 @@ const SEVERITY_ICON: Record<Severity, string> = {
 };
 
 /**
+ * The names @mentioned in a message, lowercased. Names can contain spaces, so "@Mia Chen" and
+ * "@MiaChen" both mention Mia Chen. At each @ the longest matching name wins, so "@Mia Chen" doesn't
+ * also mention someone called Mia, and a name must end at a word boundary ("@Mia" isn't "@Miach").
+ * The web and mobile renderers highlight mentions with the same rule.
+ */
+export function mentionedNames(text: string, names: string[]): Set<string> {
+  const variants = names
+    .flatMap((n) => {
+      const lower = n.toLowerCase();
+      return [lower, lower.replace(/\s+/g, "")].map((v) => ({ v, name: lower }));
+    })
+    .filter((x) => x.v)
+    .sort((a, b) => b.v.length - a.v.length);
+  const lower = text.toLowerCase();
+  const found = new Set<string>();
+  for (const m of lower.matchAll(/(^|[\s(])@/g)) {
+    const start = m.index! + m[0].length;
+    const hit = variants.find(({ v }) => lower.startsWith(v, start) && !/[\p{L}\p{N}_]/u.test(lower[start + v.length] ?? ""));
+    if (hit) found.add(hit.name);
+  }
+  return found;
+}
+
+/**
  * Decides who gets a push for a message:
  *  - Alerts (from webhooks and monitors): every member, in any channel.
  *  - Alert channels (notify = 'all'): every member, for every message.
@@ -45,14 +69,14 @@ async function recipientsFor(env: Env, job: NotifyJob): Promise<string[]> {
   const notifyAll = channel?.notify === "all";
   const text = job.message.text.toLowerCase();
   const everyone = /(^|\s)@(channel|here|everyone)\b/.test(text);
+  const mentioned = mentionedNames(job.message.text, members.map((m) => m.name));
   const skip = new Set([job.message.userId, ...(isAlert ? [] : job.onlineUserIds)]);
 
   return members
     .filter((m) => !skip.has(m.id))
     .filter((m) => {
       if (isAlert || notifyAll || job.channelKind === "dm" || everyone) return true;
-      const handle = m.name.toLowerCase().replace(/\s+/g, "");
-      return text.includes(`@${handle}`);
+      return mentioned.has(m.name.toLowerCase());
     })
     .map((m) => m.id);
 }

@@ -20,7 +20,7 @@ import { useHeaderHeight } from "expo-router/react-navigation";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { acknowledgeAlert, api, fileLink, fileSource, type AckInfo, type Attachment, type Channel, type Severity } from "../../lib/api";
 import { useSession } from "../../lib/session";
-import { Markdown } from "../../lib/markdown";
+import { Markdown, MentionNames } from "../../lib/markdown";
 import { colorFor, initials, useTheme, type Theme } from "../../lib/theme";
 import { useChannel, type UiMessage } from "../../lib/useChannel";
 
@@ -53,6 +53,21 @@ export default function ChatScreen() {
       .then(({ channel: c }) => setTitle(c.kind === "dm" ? c.name : `# ${c.name}`))
       .catch(() => {});
   }, [title, token, params.id]);
+
+  // Member names, so "@Mia Chen" is highlighted as one mention. The channel says which workspace it's in
+  // (it may not be the one selected, when opened from a notification).
+  const [names, setNames] = useState<string[]>([]);
+  useEffect(() => {
+    if (!token) return;
+    let live = true;
+    api<{ channel: Channel & { workspaceId: string } }>(`/api/channels/${params.id}`, token)
+      .then(({ channel: c }) => api<{ members: { name: string }[] }>(`/api/workspaces/${c.workspaceId}/members`, token))
+      .then(({ members }) => live && setNames(members.map((m) => m.name)))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [token, params.id]);
 
   useLayoutEffect(() => {
     nav.setOptions({
@@ -99,94 +114,96 @@ export default function ChatScreen() {
   const data = useMemo(() => [...messages].reverse(), [messages]);
 
   return (
-    <KeyboardAvoidingView
-      style={{ flex: 1, backgroundColor: t.bg }}
-      // Android draws edge-to-edge, so the window no longer shrinks for the keyboard: pad on both platforms.
-      behavior="padding"
-      keyboardVerticalOffset={headerHeight}
-    >
-      {!connected && messages.length > 0 && (
-        <View style={[styles.banner, { backgroundColor: t.mention }]}>
-          <ActivityIndicator size="small" color={t.mentionText} />
-          <Text style={{ color: t.mentionText, fontWeight: "600", fontSize: 13 }}>Reconnecting…</Text>
-        </View>
-      )}
-      {!connected && messages.length === 0 ? (
-        <ActivityIndicator style={{ flex: 1 }} />
-      ) : (
-        <FlatList
-          inverted
-          data={data}
-          keyExtractor={(m) => m.id}
-          renderItem={({ item, index }) => {
-            const prev = data[index + 1];
-            const newDay = !prev || dayKey(prev.createdAt) !== dayKey(item.createdAt);
-            const cont = !newDay && continues(prev, item);
-            return (
-              <View>
-                {newDay && <DayDivider at={item.createdAt} t={t} />}
-                <MessageRow m={item} t={t} token={token!} onAcked={markAcked} cont={cont} />
+    <MentionNames.Provider value={names}>
+      <KeyboardAvoidingView
+        style={{ flex: 1, backgroundColor: t.bg }}
+        // Android draws edge-to-edge, so the window no longer shrinks for the keyboard: pad on both platforms.
+        behavior="padding"
+        keyboardVerticalOffset={headerHeight}
+      >
+        {!connected && messages.length > 0 && (
+          <View style={[styles.banner, { backgroundColor: t.mention }]}>
+            <ActivityIndicator size="small" color={t.mentionText} />
+            <Text style={{ color: t.mentionText, fontWeight: "600", fontSize: 13 }}>Reconnecting…</Text>
+          </View>
+        )}
+        {!connected && messages.length === 0 ? (
+          <ActivityIndicator style={{ flex: 1 }} />
+        ) : (
+          <FlatList
+            inverted
+            data={data}
+            keyExtractor={(m) => m.id}
+            renderItem={({ item, index }) => {
+              const prev = data[index + 1];
+              const newDay = !prev || dayKey(prev.createdAt) !== dayKey(item.createdAt);
+              const cont = !newDay && continues(prev, item);
+              return (
+                <View>
+                  {newDay && <DayDivider at={item.createdAt} t={t} />}
+                  <MessageRow m={item} t={t} token={token!} onAcked={markAcked} cont={cont} />
+                </View>
+              );
+            }}
+            ListEmptyComponent={
+              <View style={[styles.empty, { transform: [{ scaleY: -1 }] }]}>
+                <View style={[styles.emptyIcon, { backgroundColor: t.accentSoft }]}>
+                  <Text style={{ color: t.accent, fontSize: 26, fontWeight: "800" }}>#</Text>
+                </View>
+                <Text style={{ color: t.text, fontSize: 17, fontWeight: "700" }}>No messages yet</Text>
+                <Text style={{ color: t.muted, textAlign: "center", lineHeight: 20 }}>
+                  Say hello, or mention @ai, @gemini or @llama to ask an AI teammate.
+                </Text>
               </View>
-            );
-          }}
-          ListEmptyComponent={
-            <View style={[styles.empty, { transform: [{ scaleY: -1 }] }]}>
-              <View style={[styles.emptyIcon, { backgroundColor: t.accentSoft }]}>
-                <Text style={{ color: t.accent, fontSize: 26, fontWeight: "800" }}>#</Text>
-              </View>
-              <Text style={{ color: t.text, fontSize: 17, fontWeight: "700" }}>No messages yet</Text>
-              <Text style={{ color: t.muted, textAlign: "center", lineHeight: 20 }}>
-                Say hello, or mention @ai, @gemini or @llama to ask an AI teammate.
-              </Text>
-            </View>
-          }
-          contentContainerStyle={{ paddingVertical: 8, flexGrow: 1 }}
-          keyboardDismissMode="interactive"
-        />
-      )}
-      <Text style={[styles.typing, { color: t.muted }]}>
-        {typing.length ? `${typing.join(", ")} ${typing.length > 1 ? "are" : "is"} typing…` : " "}
-      </Text>
-      {pending && (
-        <View style={[styles.pending, { backgroundColor: t.card }]}>
-          <Text style={{ color: t.muted, fontWeight: "700" }}>FILE</Text>
-          <Text style={{ color: t.text, flex: 1 }} numberOfLines={1}>{pending.name}</Text>
-          <Pressable onPress={() => setPending(null)} hitSlop={10} accessibilityLabel="Remove attachment">
-            <Text style={{ color: t.muted, fontSize: 16 }}>✕</Text>
+            }
+            contentContainerStyle={{ paddingVertical: 8, flexGrow: 1 }}
+            keyboardDismissMode="interactive"
+          />
+        )}
+        <Text style={[styles.typing, { color: t.muted }]}>
+          {typing.length ? `${typing.join(", ")} ${typing.length > 1 ? "are" : "is"} typing…` : " "}
+        </Text>
+        {pending && (
+          <View style={[styles.pending, { backgroundColor: t.card }]}>
+            <Text style={{ color: t.muted, fontWeight: "700" }}>FILE</Text>
+            <Text style={{ color: t.text, flex: 1 }} numberOfLines={1}>{pending.name}</Text>
+            <Pressable onPress={() => setPending(null)} hitSlop={10} accessibilityLabel="Remove attachment">
+              <Text style={{ color: t.muted, fontSize: 16 }}>✕</Text>
+            </Pressable>
+          </View>
+        )}
+        <View style={[styles.composer, { borderColor: t.border, backgroundColor: t.bgSoft, marginBottom: keyboardOpen ? 8 : Math.max(insets.bottom, 8) }]}>
+          <Pressable
+            onPress={pickFile}
+            disabled={uploading}
+            hitSlop={8}
+            accessibilityLabel="Attach a file"
+            style={[styles.round, { backgroundColor: t.card }]}
+          >
+            {uploading ? <ActivityIndicator size="small" color={t.accent} /> : <Text style={{ color: t.muted, fontSize: 22, lineHeight: 24 }}>+</Text>}
+          </Pressable>
+          <TextInput
+            style={[styles.input, { color: t.text }]}
+            placeholder={title ? `Message ${title}` : "Message"}
+            placeholderTextColor={t.muted}
+            value={text}
+            onChangeText={(v) => {
+              setText(v);
+              sendTyping();
+            }}
+            multiline
+          />
+          <Pressable
+            onPress={submit}
+            disabled={!text.trim() && !pending}
+            accessibilityLabel="Send"
+            style={({ pressed }) => [styles.round, { backgroundColor: text.trim() || pending ? t.accent : t.card, opacity: pressed ? 0.7 : 1 }]}
+          >
+            <Text style={{ color: text.trim() || pending ? t.onAccent : t.faint, fontSize: 18, fontWeight: "800", lineHeight: 20 }}>↑</Text>
           </Pressable>
         </View>
-      )}
-      <View style={[styles.composer, { borderColor: t.border, backgroundColor: t.bgSoft, marginBottom: keyboardOpen ? 8 : Math.max(insets.bottom, 8) }]}>
-        <Pressable
-          onPress={pickFile}
-          disabled={uploading}
-          hitSlop={8}
-          accessibilityLabel="Attach a file"
-          style={[styles.round, { backgroundColor: t.card }]}
-        >
-          {uploading ? <ActivityIndicator size="small" color={t.accent} /> : <Text style={{ color: t.muted, fontSize: 22, lineHeight: 24 }}>+</Text>}
-        </Pressable>
-        <TextInput
-          style={[styles.input, { color: t.text }]}
-          placeholder={title ? `Message ${title}` : "Message"}
-          placeholderTextColor={t.muted}
-          value={text}
-          onChangeText={(v) => {
-            setText(v);
-            sendTyping();
-          }}
-          multiline
-        />
-        <Pressable
-          onPress={submit}
-          disabled={!text.trim() && !pending}
-          accessibilityLabel="Send"
-          style={({ pressed }) => [styles.round, { backgroundColor: text.trim() || pending ? t.accent : t.card, opacity: pressed ? 0.7 : 1 }]}
-        >
-          <Text style={{ color: text.trim() || pending ? t.onAccent : t.faint, fontSize: 18, fontWeight: "800", lineHeight: 20 }}>↑</Text>
-        </Pressable>
-      </View>
-    </KeyboardAvoidingView>
+      </KeyboardAvoidingView>
+    </MentionNames.Provider>
   );
 }
 
