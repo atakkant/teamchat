@@ -31,9 +31,12 @@ const nextMinute = () => w.sql(`DELETE FROM rate_limits WHERE key LIKE 'ai:user:
 async function ask(sock, text) {
   const before = sock.frames.length;
   sock.send({ type: "send", text });
-  // Wait for the person's own message to come back, then a moment for the AI part.
-  await sock.waitFor((f, i) => sock.frames.indexOf(f) >= before && f.type === "message" && f.message.text === text);
-  await sleep(400);
+  // Wait for the person's own message to come back, then for the outcome: the AI starting a reply,
+  // or a limit notice. (A fixed pause here was flaky on slower CI machines.)
+  const after = (f) => sock.frames.indexOf(f) >= before;
+  await sock.waitFor((f) => after(f) && f.type === "message" && f.message.text === text);
+  await sock.waitFor((f) => after(f) && (f.type === "ai_start" || (f.type === "message" && f.message.userId === "system")));
+  await sleep(100); // anything else arriving late would be a bug the assertions should catch
 }
 
 test("a person can ask a limited number of times per minute", async () => {
