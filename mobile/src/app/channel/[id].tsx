@@ -129,6 +129,18 @@ export default function ChatScreen() {
         )}
         {!connected && messages.length === 0 ? (
           <ActivityIndicator style={{ flex: 1 }} />
+        ) : messages.length === 0 ? (
+          // Outside the inverted list: Android draws inverted lists flipped on both axes on some versions,
+          // so flipping this back inside the list left the text mirrored.
+          <View style={styles.empty}>
+            <View style={[styles.emptyIcon, { backgroundColor: t.accentSoft }]}>
+              <Text style={{ color: t.accent, fontSize: 26, fontWeight: "800" }}>#</Text>
+            </View>
+            <Text style={{ color: t.text, fontSize: 17, fontWeight: "700" }}>No messages yet</Text>
+            <Text style={{ color: t.muted, textAlign: "center", lineHeight: 20 }}>
+              Say hello, or mention @ai, @gemini or @llama to ask an AI teammate.
+            </Text>
+          </View>
         ) : (
           <FlatList
             inverted
@@ -145,17 +157,6 @@ export default function ChatScreen() {
                 </View>
               );
             }}
-            ListEmptyComponent={
-              <View style={[styles.empty, { transform: [{ scaleY: -1 }] }]}>
-                <View style={[styles.emptyIcon, { backgroundColor: t.accentSoft }]}>
-                  <Text style={{ color: t.accent, fontSize: 26, fontWeight: "800" }}>#</Text>
-                </View>
-                <Text style={{ color: t.text, fontSize: 17, fontWeight: "700" }}>No messages yet</Text>
-                <Text style={{ color: t.muted, textAlign: "center", lineHeight: 20 }}>
-                  Say hello, or mention @ai, @gemini or @llama to ask an AI teammate.
-                </Text>
-              </View>
-            }
             contentContainerStyle={{ paddingVertical: 8, flexGrow: 1 }}
             keyboardDismissMode="interactive"
           />
