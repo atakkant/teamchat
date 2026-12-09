@@ -67,3 +67,4 @@ cd mobile && npx tsc --noEmit
 ## Code of conduct
 
 Everyone taking part is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
