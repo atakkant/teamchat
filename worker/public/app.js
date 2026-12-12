@@ -776,7 +776,24 @@ function renderMessage(m, cont = false) {
   }
 
   const meta = el("div", "meta");
-  meta.append(el("strong", "", isNotice ? "TeamChat" : m.userName));
+  const author = el("strong", "", isNotice ? "TeamChat" : m.userName);
+  meta.append(author);
+  if (!isAI && !isBot && !isNotice) {
+    // People (not bots, AI or notices) have a profile: click their avatar or name to see it.
+    for (const target of [avatar, author]) {
+      target.classList.add("clickable");
+      target.title = `View ${m.userName}'s profile`;
+      target.tabIndex = 0;
+      target.setAttribute("role", "button");
+      target.onclick = () => attempt(() => showProfile(m.userId));
+      target.onkeydown = (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          target.onclick();
+        }
+      };
+    }
+  }
   if (isAI) meta.append(el("span", "tag", "AI"));
   if (isNotice) meta.append(el("span", "tag", "only you can see this"));
   meta.append(el("time", "", fmtTime(m.createdAt)));
@@ -1082,6 +1099,37 @@ $("test-alert").onclick = async () => {
 
 // ---------- People & invites ----------
 const ROLE_LABEL = { owner: "Owner", admin: "Admin", member: "Member" };
+
+/** Shows a person's profile. The server includes their email only if you may see it (see /members/:id). */
+async function showProfile(userId) {
+  const { profile: p } = await api(`/api/workspaces/${state.workspaceId}/members/${encodeURIComponent(userId)}`);
+  $("profile-avatar").textContent = initials(p.name);
+  $("profile-avatar").style.background = colorFor(p.name);
+  $("profile-name").textContent = p.id === state.user.id ? `${p.name} (you)` : p.name;
+  $("profile-role").textContent = ROLE_LABEL[p.role] ?? p.role;
+  const rows = [];
+  if (p.email) {
+    const link = el("a", "", p.email);
+    link.href = `mailto:${p.email}`;
+    const copy = el("button", "link", "Copy");
+    copy.type = "button";
+    copy.onclick = () =>
+      attempt(async () => {
+        await navigator.clipboard.writeText(p.email);
+        ui.toast("Email copied");
+      });
+    rows.push(["Email", [link, copy]]);
+  }
+  rows.push(["Member since", [new Date(p.joinedAt).toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" })]]);
+  $("profile-fields").replaceChildren(
+    ...rows.flatMap(([label, value]) => {
+      const dd = document.createElement("dd");
+      dd.append(...value);
+      return [el("dt", "", label), dd];
+    }),
+  );
+  $("profile-dialog").showModal();
+}
 
 async function loadPeople() {
   const ws = state.workspaces.find((w) => w.id === state.workspaceId);

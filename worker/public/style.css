@@ -289,6 +289,15 @@ dialog .card.settings { width: min(680px, calc(100vw - 32px)); }
 .card .dialog-actions .btn.secondary { border-color: var(--border); }
 .user-list { list-style: none; padding: 0; margin: 0; max-height: 320px; overflow-y: auto; }
 .user-list li { padding: 8px 10px; border-radius: 8px; cursor: pointer; display: flex; align-items: center; gap: 10px; }
+.msg .avatar.clickable, .msg .meta strong.clickable { cursor: pointer; }
+.msg .meta strong.clickable:hover { text-decoration: underline; }
+.profile-head { display: flex; align-items: center; gap: 12px; }
+.profile-head .avatar { width: 56px; height: 56px; font-size: 22px; border-radius: 14px; flex: none; }
+.profile-head > div { display: flex; flex-direction: column; min-width: 0; }
+.profile-head strong { font-size: 18px; overflow-wrap: anywhere; }
+.profile-fields { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; margin: 4px 0 0; }
+.profile-fields dt { color: var(--muted); font-size: 13px; }
+.profile-fields dd { margin: 0; font-size: 14px; overflow-wrap: anywhere; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .user-list li .avatar { width: 28px; height: 28px; font-size: 12px; border-radius: 8px; }
 .user-list li:hover { background: var(--hover); }
 .check { flex-direction: row; align-items: center; gap: 8px; font-weight: 500; font-size: 14px; }

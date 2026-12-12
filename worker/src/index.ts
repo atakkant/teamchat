@@ -515,6 +515,26 @@ async function route(req: Request, env: Env): Promise<Response> {
     return json({ members: results, role: ws.role });
   }
 
+  // One person's profile, shown when you click their avatar. The email is shown to admins (as in the
+  // member list), to the person themselves, and to someone who has a direct message with them.
+  if ((m = path.match(/^\/api\/workspaces\/([^/]+)\/members\/([^/]+)$/)) && method === "GET") {
+    const ws = await requireWorkspace(env, m[1], me.sub);
+    const target = await env.DB.prepare(
+      `SELECT u.id, u.name, u.email, wm.role, wm.joined_at AS joinedAt
+       FROM workspace_members wm JOIN users u ON u.id = wm.user_id WHERE wm.workspace_id = ? AND u.id = ?`,
+    )
+      .bind(ws.id, m[2])
+      .first<{ id: string; name: string; email: string; role: Role; joinedAt: number }>();
+    if (!target) throw new HttpError(404, "That person isn't in this workspace");
+    let showEmail = isAdmin(ws.role) || target.id === me.sub;
+    if (!showEmail) {
+      const dmKey = `${ws.id}:${[me.sub, target.id].sort().join(":")}`;
+      showEmail = !!(await env.DB.prepare(`SELECT 1 FROM channels WHERE dm_key = ?`).bind(dmKey).first());
+    }
+    const { email, ...rest } = target;
+    return json({ profile: showEmail ? { ...rest, email } : rest });
+  }
+
   if ((m = path.match(/^\/api\/workspaces\/([^/]+)\/members\/([^/]+)$/)) && (method === "POST" || method === "DELETE")) {
     const ws = await requireWorkspace(env, m[1], me.sub);
     const targetId = m[2];

@@ -163,3 +163,25 @@ describe("workspaces are separate teams", () => {
     assert.equal(r.status, 403);
   });
 });
+
+describe("profiles", () => {
+  test("a profile shows the email to admins, to yourself, and to people you have a DM with", async () => {
+    const pat = await invitePerson(w, owner, "default", { name: "Pat" });
+    const quinn = await invitePerson(w, owner, "default", { name: "Quinn" });
+    const profile = (token, id) => w.api(`/api/workspaces/default/members/${id}`, { token }).then((r) => r.profile);
+
+    const asStranger = await profile(quinn.token, pat.user.id);
+    assert.equal(asStranger.name, "Pat");
+    assert.equal(asStranger.role, "member");
+    assert.ok(!("email" in asStranger), "no shared DM, so no email");
+    assert.ok((await profile(admin.token, pat.user.id)).email, "admins see it");
+    assert.ok((await profile(pat.token, pat.user.id)).email, "you see your own");
+
+    await w.api("/api/dms", { token: quinn.token, json: { userId: pat.user.id, workspaceId: "default" } });
+    assert.ok((await profile(quinn.token, pat.user.id)).email, "Quinn has a DM with Pat");
+    assert.ok((await profile(pat.token, quinn.user.id)).email, "and the other way round");
+
+    const r = await w.api(`/api/workspaces/default/members/nobody`, { token: quinn.token, raw: true });
+    assert.equal(r.status, 404);
+  });
+});

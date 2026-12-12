@@ -112,6 +112,17 @@
     </form>
   </dialog>
 
+  <dialog id="profile-dialog">
+    <form method="dialog" class="card profile">
+      <div class="settings-head"><h3>Profile</h3><button value="cancel" class="icon" title="Close"><svg class="i"><use href="#i-x"/></svg></button></div>
+      <div class="profile-head">
+        <span class="avatar" id="profile-avatar"></span>
+        <div><strong id="profile-name"></strong><span class="muted small" id="profile-role"></span></div>
+      </div>
+      <dl class="profile-fields" id="profile-fields"></dl>
+    </form>
+  </dialog>
+
   <!-- Generic dialog used for prompts and confirmations (built by ui.* in app.js) -->
   <dialog id="ui-dialog"><form method="dialog" class="card" id="ui-form"></form></dialog>
   <div class="toasts" id="toasts" aria-live="polite"></div>

@@ -1,9 +1,10 @@
 import * as DocumentPicker from "expo-document-picker";
 import { useLocalSearchParams, useNavigation } from "expo-router";
-import { memo, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  Modal,
   FlatList,
   Image,
   Keyboard,
@@ -57,11 +58,15 @@ export default function ChatScreen() {
   // Member names, so "@Mia Chen" is highlighted as one mention. The channel says which workspace it's in
   // (it may not be the one selected, when opened from a notification).
   const [names, setNames] = useState<string[]>([]);
+  const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   useEffect(() => {
     if (!token) return;
     let live = true;
     api<{ channel: Channel & { workspaceId: string } }>(`/api/channels/${params.id}`, token)
-      .then(({ channel: c }) => api<{ members: { name: string }[] }>(`/api/workspaces/${c.workspaceId}/members`, token))
+      .then(({ channel: c }) => {
+        if (live) setWorkspaceId(c.workspaceId);
+        return api<{ members: { name: string }[] }>(`/api/workspaces/${c.workspaceId}/members`, token);
+      })
       .then(({ members }) => live && setNames(members.map((m) => m.name)))
       .catch(() => {});
     return () => {
@@ -110,6 +115,19 @@ export default function ChatScreen() {
     }
   };
 
+  // Tapping a person's avatar or name shows their profile. The server includes the email only if you
+  // may see it: admins, the person themselves, and someone who has a DM with them.
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const showProfile = useCallback(
+    (userId: string) => {
+      if (!token || !workspaceId) return;
+      api<{ profile: Profile }>(`/api/workspaces/${workspaceId}/members/${encodeURIComponent(userId)}`, token)
+        .then(({ profile: p }) => setProfile(p))
+        .catch((e) => Alert.alert("Couldn't load the profile", (e as Error).message));
+    },
+    [token, workspaceId],
+  );
+
   // Inverted list keeps the newest message at the bottom and handles keyboard/scroll naturally.
   const data = useMemo(() => [...messages].reverse(), [messages]);
 
@@ -153,7 +171,7 @@ export default function ChatScreen() {
               return (
                 <View>
                   {newDay && <DayDivider at={item.createdAt} t={t} />}
-                  <MessageRow m={item} t={t} token={token!} onAcked={markAcked} cont={cont} />
+                  <MessageRow m={item} t={t} token={token!} onAcked={markAcked} onProfile={showProfile} cont={cont} />
                 </View>
               );
             }}
@@ -204,6 +222,7 @@ export default function ChatScreen() {
           </Pressable>
         </View>
       </KeyboardAvoidingView>
+      <ProfileModal profile={profile} t={t} onClose={() => setProfile(null)} />
     </MentionNames.Provider>
   );
 }
@@ -297,7 +316,68 @@ const AlertRow = memo(function AlertRow({ m, t, token, onAcked }: { m: UiMessage
 // Avatar colour per AI teammate: Claude (@ai/@claude), Gemini (@gemini), Workers AI (@llama).
 const AI_COLORS: Record<string, string> = { ai: "#6b4fbb", "ai:gemini": "#1a73e8", "ai:llama": "#f38020" };
 
-const MessageRow = memo(function MessageRow({ m, t, token, onAcked, cont }: { m: UiMessage; t: Theme; token: string; onAcked: OnAcked; cont: boolean }) {
+type Profile = { id: string; name: string; role: "owner" | "admin" | "member"; joinedAt: number; email?: string };
+const ROLE_LABEL: Record<Profile["role"], string> = { owner: "Owner", admin: "Admin", member: "Member" };
+
+function ProfileModal({ profile, t, onClose }: { profile: Profile | null; t: Theme; onClose: () => void }) {
+  const p = profile;
+  return (
+    <Modal visible={!!p} transparent animationType="fade" onRequestClose={onClose}>
+      <Pressable style={styles.backdrop} onPress={onClose}>
+        {p && (
+          <Pressable style={[styles.sheet, { backgroundColor: t.bg }]} onPress={() => {}}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 14 }}>
+              <View style={[styles.avatar, styles.avatarLarge, { backgroundColor: colorFor(p.name) }]}>
+                <Text style={[styles.avatarText, { fontSize: 22 }]}>{initials(p.name)}</Text>
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={{ color: t.text, fontSize: 19, fontWeight: "700" }}>{p.name}</Text>
+                <Text style={{ color: t.muted, fontSize: 13 }}>{ROLE_LABEL[p.role] ?? p.role}</Text>
+              </View>
+            </View>
+            {!!p.email && (
+              <View style={styles.profileField}>
+                <Text style={{ color: t.muted, fontSize: 12 }}>Email</Text>
+                <Text
+                  selectable
+                  style={{ color: t.accent, fontSize: 15 }}
+                  onPress={() => Linking.openURL(`mailto:${p.email}`).catch(() => {})}
+                >
+                  {p.email}
+                </Text>
+              </View>
+            )}
+            <View style={styles.profileField}>
+              <Text style={{ color: t.muted, fontSize: 12 }}>Member since</Text>
+              <Text style={{ color: t.text, fontSize: 15 }}>
+                {new Date(p.joinedAt).toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" })}
+              </Text>
+            </View>
+            <Pressable style={[styles.closeButton, { borderColor: t.border }]} onPress={onClose}>
+              <Text style={{ color: t.text, fontWeight: "600" }}>Close</Text>
+            </Pressable>
+          </Pressable>
+        )}
+      </Pressable>
+    </Modal>
+  );
+}
+
+const MessageRow = memo(function MessageRow({
+  m,
+  t,
+  token,
+  onAcked,
+  onProfile,
+  cont,
+}: {
+  m: UiMessage;
+  t: Theme;
+  token: string;
+  onAcked: OnAcked;
+  onProfile: (userId: string) => void;
+  cont: boolean;
+}) {
   if (m.alert) return <AlertRow m={m} t={t} token={token} onAcked={onAcked} />;
   const isAI = m.userId === "ai" || m.userId.startsWith("ai:");
   if (m.userId === "system") {
@@ -317,19 +397,31 @@ const MessageRow = memo(function MessageRow({ m, t, token, onAcked, cont }: { m:
     }
   };
   const time = new Date(m.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  // People have a profile; AI teammates and integrations (bot:...) don't.
+  const isPerson = !isAI && !m.userId.startsWith("bot:");
+  const openProfile = isPerson ? () => onProfile(m.userId) : undefined;
   return (
     <View style={[styles.row, cont && styles.rowCont]}>
       {cont ? (
         <View style={styles.gutter} />
       ) : (
-        <View style={[styles.avatar, { backgroundColor: isAI ? (AI_COLORS[m.userId] ?? AI_COLORS.ai) : colorFor(m.userName) }]}>
+        <Pressable
+          onPress={openProfile}
+          disabled={!isPerson}
+          accessibilityRole={isPerson ? "button" : undefined}
+          accessibilityLabel={isPerson ? `${m.userName}'s profile` : undefined}
+          hitSlop={4}
+          style={[styles.avatar, { backgroundColor: isAI ? (AI_COLORS[m.userId] ?? AI_COLORS.ai) : colorFor(m.userName) }]}
+        >
           <Text style={styles.avatarText}>{isAI ? "✦" : initials(m.userName)}</Text>
-        </View>
+        </Pressable>
       )}
       <View style={{ flex: 1, minWidth: 0 }}>
         {!cont && (
           <View style={styles.meta}>
-            <Text style={{ color: t.text, fontWeight: "700", fontSize: 15 }}>{m.userName}</Text>
+            <Text style={{ color: t.text, fontWeight: "700", fontSize: 15 }} onPress={openProfile}>
+              {m.userName}
+            </Text>
             {isAI && (
               <View style={[styles.tag, { backgroundColor: t.ai, borderColor: t.aiBorder }]}>
                 <Text style={{ color: t.muted, fontSize: 10, fontWeight: "700" }}>AI</Text>
@@ -390,6 +482,11 @@ const styles = StyleSheet.create({
   tag: { paddingHorizontal: 5, borderRadius: 4, borderWidth: 1 },
   avatar: { width: 36, height: 36, borderRadius: 10, alignItems: "center", justifyContent: "center" },
   avatarText: { color: "#fff", fontWeight: "700", fontSize: 14 },
+  avatarLarge: { width: 56, height: 56, borderRadius: 14 },
+  backdrop: { flex: 1, backgroundColor: "rgba(0,0,0,.45)", justifyContent: "center", padding: 24 },
+  sheet: { borderRadius: 16, padding: 20, gap: 4 },
+  profileField: { marginTop: 14, gap: 2 },
+  closeButton: { marginTop: 20, borderWidth: 1, borderRadius: 10, paddingVertical: 10, alignItems: "center" },
   meta: { flexDirection: "row", gap: 8, alignItems: "center", marginBottom: 2 },
   file: { marginTop: 6, borderWidth: 1, borderRadius: 10, padding: 8, alignSelf: "flex-start", maxWidth: "100%" },
   fileIcon: { width: 38, height: 38, borderRadius: 8, alignItems: "center", justifyContent: "center" },
