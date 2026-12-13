@@ -73,17 +73,20 @@ export async function listSessions(env: Env, userId: string) {
 }
 
 export async function revokeSession(env: Env, userId: string, sid: string): Promise<boolean> {
-  const r = await env.DB.prepare(`UPDATE sessions SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL`)
-    .bind(Date.now(), sid, userId)
-    .run();
+  const [r] = await env.DB.batch([
+    env.DB.prepare(`UPDATE sessions SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL`).bind(Date.now(), sid, userId),
+    // A signed-out device stops getting pushes, even if the app couldn't unregister itself.
+    env.DB.prepare(`DELETE FROM push_tokens WHERE session_id = ? AND user_id = ?`).bind(sid, userId),
+  ]);
   return r.meta.changes > 0;
 }
 
 /** Signs a user out everywhere (optionally keeping one session, e.g. the device asking). */
 export async function revokeAllSessions(env: Env, userId: string, keepSid?: string): Promise<number> {
-  const r = await env.DB.prepare(`UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL AND id != ?`)
-    .bind(Date.now(), userId, keepSid ?? "")
-    .run();
+  const [r] = await env.DB.batch([
+    env.DB.prepare(`UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL AND id != ?`).bind(Date.now(), userId, keepSid ?? ""),
+    env.DB.prepare(`DELETE FROM push_tokens WHERE user_id = ? AND (session_id IS NULL OR session_id != ?)`).bind(userId, keepSid ?? ""),
+  ]);
   return r.meta.changes;
 }
 

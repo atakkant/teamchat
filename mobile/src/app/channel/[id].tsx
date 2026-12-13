@@ -1,5 +1,5 @@
 import * as DocumentPicker from "expo-document-picker";
-import { useLocalSearchParams, useNavigation } from "expo-router";
+import { useLocalSearchParams, useNavigation, type ErrorBoundaryProps } from "expo-router";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
@@ -25,6 +25,20 @@ import { Markdown, MentionNames } from "../../lib/markdown";
 import { colorFor, initials, useTheme, type Theme } from "../../lib/theme";
 import { useChannel, type UiMessage } from "../../lib/useChannel";
 
+/** If something in the channel can't be shown, offer a retry instead of crashing the whole app. */
+export function ErrorBoundary({ error, retry }: ErrorBoundaryProps) {
+  const t = useTheme();
+  return (
+    <View style={[styles.empty, { backgroundColor: t.bg }]}>
+      <Text style={{ color: t.text, fontSize: 17, fontWeight: "700" }}>This channel couldn't be shown</Text>
+      <Text style={{ color: t.muted, textAlign: "center" }}>{error.message}</Text>
+      <Pressable onPress={retry} style={[styles.closeButton, { borderColor: t.border, paddingHorizontal: 24 }]}>
+        <Text style={{ color: t.text, fontWeight: "600" }}>Try again</Text>
+      </Pressable>
+    </View>
+  );
+}
+
 export default function ChatScreen() {
   const t = useTheme();
   const nav = useNavigation();
@@ -41,30 +55,29 @@ export default function ChatScreen() {
   }, []);
   const { token } = useSession();
   const params = useLocalSearchParams<{ id: string; name?: string; kind?: Channel["kind"] }>();
+  // The id comes from the route, which a link from anywhere can set: only accept a real channel id, so
+  // "../auth/logout" can't turn the API calls below into other requests.
+  const channelId = /^[\w-]{1,64}$/.test(params.id ?? "") ? params.id : "invalid";
+  // The name passed by the channel list shows at once; the server's name replaces it once loaded.
   const [title, setTitle] = useState(params.name ? (params.kind === "dm" ? params.name : `# ${params.name}`) : "");
-  const { messages, online, typing, connected, send, sendTyping, markAcked } = useChannel(params.id, token);
+  const { messages, online, typing, connected, send, sendTyping, markAcked } = useChannel(channelId, token);
   const [text, setText] = useState("");
   const [pending, setPending] = useState<Attachment | null>(null);
   const [uploading, setUploading] = useState(false);
 
-  // Opened from a notification: we only have the id, so look up the name (it may be in another workspace).
-  useEffect(() => {
-    if (title || !token) return;
-    api<{ channel: Channel }>(`/api/channels/${params.id}`, token)
-      .then(({ channel: c }) => setTitle(c.kind === "dm" ? c.name : `# ${c.name}`))
-      .catch(() => {});
-  }, [title, token, params.id]);
-
-  // Member names, so "@Mia Chen" is highlighted as one mention. The channel says which workspace it's in
-  // (it may not be the one selected, when opened from a notification).
+  // The channel's name, and member names so "@Mia Chen" is highlighted as one mention. The channel says
+  // which workspace it's in (it may not be the one selected, when opened from a notification).
   const [names, setNames] = useState<string[]>([]);
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   useEffect(() => {
     if (!token) return;
     let live = true;
-    api<{ channel: Channel & { workspaceId: string } }>(`/api/channels/${params.id}`, token)
+    api<{ channel: Channel & { workspaceId: string } }>(`/api/channels/${channelId}`, token)
       .then(({ channel: c }) => {
-        if (live) setWorkspaceId(c.workspaceId);
+        if (live) {
+          setWorkspaceId(c.workspaceId);
+          setTitle(c.kind === "dm" ? c.name : `# ${c.name}`);
+        }
         return api<{ members: { name: string }[] }>(`/api/workspaces/${c.workspaceId}/members`, token);
       })
       .then(({ members }) => live && setNames(members.map((m) => m.name)))
@@ -72,7 +85,7 @@ export default function ChatScreen() {
     return () => {
       live = false;
     };
-  }, [token, params.id]);
+  }, [token, channelId]);
 
   useLayoutEffect(() => {
     nav.setOptions({
@@ -97,7 +110,7 @@ export default function ChatScreen() {
       const form = new FormData();
       // React Native's FormData accepts { uri, name, type } for files.
       form.append("file", { uri: asset.uri, name: asset.name, type: asset.mimeType ?? "application/octet-stream" } as unknown as Blob);
-      const { attachment } = await api<{ attachment: Attachment }>(`/api/channels/${params.id}/files`, token, { body: form });
+      const { attachment } = await api<{ attachment: Attachment }>(`/api/channels/${channelId}/files`, token, { body: form });
       setPending(attachment);
     } catch (e) {
       Alert.alert("Upload failed", (e as Error).message);
@@ -115,8 +128,7 @@ export default function ChatScreen() {
     }
   };
 
-  // Tapping a person's avatar or name shows their profile. The server includes the email only if you
-  // may see it: admins, the person themselves, and someone who has a DM with them.
+  // Tapping a person's avatar or name shows their profile: name, role, email and when they joined.
   const [profile, setProfile] = useState<Profile | null>(null);
   const showProfile = useCallback(
     (userId: string) => {
@@ -391,7 +403,7 @@ const MessageRow = memo(function MessageRow({
   }
   const openAttachment = async (a: Attachment) => {
     try {
-      await Linking.openURL(await fileLink(a.key, token)); // five-minute link to just this file
+      await Linking.openURL(await fileLink(a.key, token)); // two-minute link to just this file
     } catch (e) {
       Alert.alert("Couldn't open the file", (e as Error).message);
     }

@@ -30,6 +30,12 @@ interface ParsedAlert {
 }
 
 type Json = Record<string, unknown>;
+
+export class InvalidAlertJson extends Error {
+  constructor() {
+    super("The body is sent as JSON but isn't valid JSON");
+  }
+}
 const str = (v: unknown) => (typeof v === "string" ? v : v == null ? "" : JSON.stringify(v));
 
 /**
@@ -48,7 +54,9 @@ export function parseAlertPayload(contentType: string, raw: string): ParsedAlert
   try {
     body = JSON.parse(raw) as Json;
   } catch {
-    return { severity: "info", title: "Webhook", text: raw.trim() };
+    // Refuse rather than guess: posting it as "info" quietly turned broken critical alerts into
+    // ones that never page anyone. The sender sees the 400 and can fix its JSON.
+    throw new InvalidAlertJson();
   }
 
   // Alertmanager / Grafana unified alerting
@@ -126,9 +134,9 @@ export async function postAlert(
 
 const FAILURES_BEFORE_DOWN = 2; // two failed checks in a row (about 2 minutes) before alerting
 const CHECK_TIMEOUT_MS = 10_000;
-// Stay well under per-invocation subrequest limits. Monitors are checked oldest-first, so with more
-// than this many across all workspaces each one is simply checked less often than once a minute.
-// A hosted, multi-tenant setup would want a per-workspace cap or a queue here.
+// Stay well under per-invocation subrequest limits. Each run takes the least recently checked monitor
+// of every workspace first, then the second of each, and so on, so a workspace with many monitors
+// slows down only its own checks. Workspaces are also capped at 25 monitors (index.ts).
 const MAX_MONITORS_PER_RUN = 40;
 
 interface MonitorRow {
@@ -148,18 +156,81 @@ export interface CheckResult {
   latency: number;
 }
 
+const MAX_REDIRECTS = 3;
+const MAX_BODY_BYTES = 1024 * 1024; // keyword checks read at most 1 MB of the page
+
+/**
+ * Why a monitor may not fetch this URL, or null if it may. Monitors run on the server, so without this
+ * a workspace admin could make it fetch private or link-local addresses (or this server itself).
+ * Hostnames that resolve to private addresses can't be reached from Cloudflare's network anyway.
+ */
+export function monitorUrlProblem(url: URL, ownHost?: string): string | null {
+  if (url.protocol !== "https:" && url.protocol !== "http:") return "Only http(s) URLs";
+  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  if (ownHost && host === ownHost.toLowerCase()) return "A monitor can't check this TeamChat server itself";
+  if (host === "localhost" || /\.(localhost|local|internal|lan|home\.arpa)$/.test(host)) return "Private hostnames aren't allowed";
+  if (host.startsWith("[")) {
+    // IPv6 literal: only global unicast (2000::/3) outside documentation, Teredo and 6to4-mapped ranges.
+    const v6 = host.slice(1, -1);
+    if (!/^[23][0-9a-f]{0,3}:/.test(v6) || /^2001:(db8|0?:)|^2002:/.test(v6)) return "Private or reserved IP addresses aren't allowed";
+    return null;
+  }
+  const v4 = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/); // the URL parser has already normalised 0x7f.1 etc.
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    const reserved =
+      a === 0 || a === 10 || a === 127 || a >= 224 ||
+      (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) || (a === 192 && b === 0) || (a === 198 && (b === 18 || b === 19));
+    if (reserved) return "Private or reserved IP addresses aren't allowed";
+  }
+  return null;
+}
+
+/** Reads up to MAX_BODY_BYTES of a response as text, then stops downloading. */
+async function readCapped(res: Response): Promise<string> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let bytes = 0;
+  while (bytes < MAX_BODY_BYTES) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    bytes += value.byteLength;
+    text += decoder.decode(value, { stream: true });
+  }
+  await reader.cancel().catch(() => {});
+  return text;
+}
+
 export async function checkUrl(url: string, keyword: string | null): Promise<CheckResult> {
   const started = Date.now();
   try {
-    const res = await fetch(url, {
-      redirect: "follow",
-      signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
-      headers: { "User-Agent": "TeamChat-Uptime/1.0", "Cache-Control": "no-cache" },
-    });
+    // Follow redirects by hand, so every hop gets the same address check as the URL itself.
+    let target = new URL(url);
+    let res: Response | null = null;
+    for (let hop = 0; ; hop++) {
+      const problem = monitorUrlProblem(target);
+      if (problem) return { ok: false, error: hop ? `Redirected to a blocked address: ${problem}` : problem, latency: Date.now() - started };
+      res = await fetch(target.toString(), {
+        redirect: "manual",
+        signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
+        headers: { "User-Agent": "TeamChat-Uptime/1.0", "Cache-Control": "no-cache" },
+      });
+      const location = res.status >= 300 && res.status < 400 ? res.headers.get("Location") : null;
+      if (!location) break;
+      await res.body?.cancel();
+      if (hop >= MAX_REDIRECTS) return { ok: false, error: `More than ${MAX_REDIRECTS} redirects`, latency: Date.now() - started };
+      target = new URL(location, target);
+    }
     const latency = Date.now() - started;
-    if (res.status >= 400) return { ok: false, error: `HTTP ${res.status} ${res.statusText}`.trim(), latency };
+    if (res.status >= 400) {
+      await res.body?.cancel();
+      return { ok: false, error: `HTTP ${res.status} ${res.statusText}`.trim(), latency };
+    }
     if (keyword) {
-      const body = await res.text();
+      const body = await readCapped(res);
       if (!body.includes(keyword)) return { ok: false, error: `Response doesn't contain "${keyword}"`, latency };
     } else {
       await res.body?.cancel();
@@ -186,8 +257,13 @@ export function formatDuration(ms: number): string {
 /** Runs every minute from the cron trigger. Alerts only on state changes, so a long outage sends one alert. */
 export async function runMonitors(env: Env, check = checkUrl): Promise<void> {
   const { results } = await env.DB.prepare(
-    `SELECT id, channel_id, name, url, keyword, status, fail_count, last_change FROM monitors
-     ORDER BY last_checked IS NOT NULL, last_checked LIMIT ?`,
+    `SELECT id, channel_id, name, url, keyword, status, fail_count, last_change FROM (
+       SELECT m.*, ROW_NUMBER() OVER (
+         PARTITION BY c.workspace_id ORDER BY m.last_checked IS NOT NULL, m.last_checked
+       ) AS turn
+       FROM monitors m JOIN channels c ON c.id = m.channel_id
+     )
+     ORDER BY turn, last_checked IS NOT NULL, last_checked LIMIT ?`,
   )
     .bind(MAX_MONITORS_PER_RUN)
     .all<MonitorRow>();

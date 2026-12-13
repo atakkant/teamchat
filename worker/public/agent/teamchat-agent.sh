@@ -34,10 +34,17 @@ if command -v flock >/dev/null; then
 fi
 
 json_escape() {
-  local s=$1
-  s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\t'/\\t}; s=${s//$'\r'/}; s=${s//$'\n'/\\n}
+  local s
+  # Log output often has colour codes and other control characters, which aren't allowed in JSON
+  # strings: drop colour sequences, then any control character except tab and newline.
+  s=$(printf '%s' "$1" | sed -E $'s/\x1b\\[[0-9;?]*[ -\\/]*[@-~]//g' | LC_ALL=C tr -d '\000-\010\013-\037\177')
+  s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\t'/\\t}; s=${s//$'\n'/\\n}
   printf '%s' "$s"
 }
+
+# The URLs are secrets, so give them to curl on stdin instead of the command line, where any user
+# on this server could read them with `ps`.
+curl_url() { printf 'url = "%s"\n' "$1"; }
 
 # post_alert <severity> <key> <title> <text>
 post_alert() {
@@ -45,13 +52,13 @@ post_alert() {
   local body
   body=$(printf '{"severity":"%s","key":"%s","title":"%s","text":"%s"}' \
     "$1" "$(json_escape "$2")" "$(json_escape "$3")" "$(json_escape "${4:0:3000}")")
-  curl -fsS -m 15 --retry 2 -o /dev/null -H 'Content-Type: application/json' --data-binary "$body" "$WEBHOOK_URL" \
+  curl_url "$WEBHOOK_URL" | curl -fsS -m 15 --retry 2 -o /dev/null -H 'Content-Type: application/json' --data-binary "$body" --config - \
     || echo "teamchat-agent: failed to post alert: $3" >&2
 }
 
 ping_heartbeat() {
   [ -n "${HEARTBEAT_URL:-}" ] || return 0
-  curl -fsS -m 10 --retry 3 -o /dev/null "$HEARTBEAT_URL" || echo "teamchat-agent: heartbeat ping failed" >&2
+  curl_url "$HEARTBEAT_URL" | curl -fsS -m 10 --retry 3 -o /dev/null --config - || echo "teamchat-agent: heartbeat ping failed" >&2
 }
 
 if [ "${1:-}" = "--test" ]; then

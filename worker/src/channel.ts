@@ -21,6 +21,13 @@ type Notify = (text: string) => void;
 const HISTORY_ON_CONNECT = 50;
 const AI_CONTEXT_MESSAGES = 40;
 const MAX_TEXT = 8000;
+const MESSAGES_PER_10S = 20;
+/** Same pattern notify.ts uses to push to everyone. */
+const EVERYONE = /(^|\s)@(channel|here|everyone)\b/;
+/** A client frame is a short message plus a file key; anything bigger is refused before parsing. */
+const MAX_FRAME_BYTES = 32 * 1024;
+/** Matches the keys POST /api/channels/:id/files creates: <channel>/<uuid>/<safe name>. */
+const FILE_KEY = /^([^/]+)\/[0-9a-f-]{36}\/([\w.\- ]{1,120})$/;
 
 /**
  * One instance per channel (or DM). Holds every WebSocket for the channel, assigns order,
@@ -38,6 +45,8 @@ export class ChannelRoom extends DurableObject<Env> {
   private sql: SqlStorage;
   /** AI replies being streamed right now, so a client that (re)connects mid-reply can catch up. */
   private streams = new Map<string, ActiveStream>();
+  /** Recent event times per person, for the flood limits below. In memory: resets when the channel sleeps. */
+  private recentEvents = new Map<string, number[]>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -73,7 +82,8 @@ export class ChannelRoom extends DurableObject<Env> {
         userName: req.headers.get("X-User-Name")!,
       };
       const { 0: client, 1: server } = new WebSocketPair();
-      this.ctx.acceptWebSocket(server, [info.userId]);
+      // Tagged by user and by session, so signing out a session can close exactly its sockets.
+      this.ctx.acceptWebSocket(server, [info.userId, `sid:${req.headers.get("X-Session-Id") ?? ""}`]);
       server.serializeAttachment(info);
       this.send(server, { type: "history", messages: this.recent(HISTORY_ON_CONNECT) });
       for (const [id, s] of this.streams) {
@@ -85,8 +95,10 @@ export class ChannelRoom extends DurableObject<Env> {
     }
 
     if (url.pathname === "/history") {
-      const before = Number(url.searchParams.get("before") ?? Number.MAX_SAFE_INTEGER);
-      const limit = Math.min(Number(url.searchParams.get("limit") ?? 50), 200);
+      const beforeParam = Number(url.searchParams.get("before"));
+      const before = url.searchParams.has("before") && Number.isFinite(beforeParam) ? beforeParam : Number.MAX_SAFE_INTEGER;
+      const limitParam = Math.floor(Number(url.searchParams.get("limit") ?? 50));
+      const limit = Number.isFinite(limitParam) ? Math.min(Math.max(limitParam, 1), 200) : 50; // LIMIT -1 means "no limit" in SQLite
       return Response.json({ messages: this.recent(limit, before) });
     }
 
@@ -103,7 +115,10 @@ export class ChannelRoom extends DurableObject<Env> {
         userId.startsWith("bot:") ? (body.alert ?? null) : null,
         (text) => notices.push(text),
       );
-      return msg ? Response.json({ message: msg, notices }) : Response.json({ error: "Empty message" }, { status: 400 });
+      if (msg) return Response.json({ message: msg, notices });
+      return notices.length && /too fast|3 times/.test(notices[0])
+        ? Response.json({ error: notices[0] }, { status: 429 })
+        : Response.json({ error: notices[0] ?? "Empty message" }, { status: 400 });
     }
 
     if (url.pathname === "/ack" && req.method === "POST") {
@@ -114,11 +129,17 @@ export class ChannelRoom extends DurableObject<Env> {
     }
 
     if (url.pathname === "/kick" && req.method === "POST") {
-      // Called by the Worker when someone is removed from the workspace: close their open sockets.
-      const userId = req.headers.get("X-Kick-User");
-      for (const ws of this.ctx.getWebSockets(userId ?? "")) {
+      // Called by the Worker when someone is removed from the workspace (all their sockets), or signs
+      // out a session (that session's sockets, or every other one).
+      const userId = req.headers.get("X-Kick-User") ?? "";
+      const session = req.headers.get("X-Kick-Session");
+      const keep = req.headers.get("X-Keep-Session");
+      const targets = session ? this.ctx.getWebSockets(`sid:${session}`) : this.ctx.getWebSockets(userId);
+      const keepSockets = new Set(keep ? this.ctx.getWebSockets(`sid:${keep}`) : []);
+      for (const ws of targets) {
+        if (keepSockets.has(ws) || (session && this.ctx.getTags(ws)[0] !== userId)) continue;
         try {
-          ws.close(4003, "Removed from workspace");
+          ws.close(4003, session || keep ? "Signed out" : "Removed from workspace");
         } catch {
           /* already closed */
         }
@@ -143,6 +164,8 @@ export class ChannelRoom extends DurableObject<Env> {
   async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
     const info = ws.deserializeAttachment() as SocketInfo;
     let frame: ClientFrame;
+    const size = typeof raw === "string" ? raw.length : raw.byteLength;
+    if (size > MAX_FRAME_BYTES) return this.send(ws, { type: "error", error: "Message too large" });
     try {
       frame = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw));
     } catch {
@@ -150,6 +173,7 @@ export class ChannelRoom extends DurableObject<Env> {
     }
 
     if (frame.type === "typing") {
+      if (!this.allow(`typing:${info.userId}`, 1, 1500)) return; // clients send at most one every few seconds
       this.broadcast({ type: "typing", userId: info.userId, userName: info.userName }, ws);
       return;
     }
@@ -175,12 +199,27 @@ export class ChannelRoom extends DurableObject<Env> {
 
   private async handleSend(
     author: SocketInfo,
-    rawText: string,
-    attachment: Attachment | null,
+    rawText: unknown,
+    rawAttachment: unknown,
     alert: AlertInfo | null = null,
     notify: Notify = () => {},
   ): Promise<ChatMessage | null> {
-    const text = (rawText ?? "").trim().slice(0, MAX_TEXT);
+    const text = (typeof rawText === "string" ? rawText : "").trim().slice(0, MAX_TEXT);
+    // People (not bots, which have their own limits) can't flood the channel or keep pinging everyone.
+    if (!author.userId.startsWith("bot:")) {
+      if (!this.allow(`msg:${author.userId}`, MESSAGES_PER_10S, 10_000)) {
+        notify("You're sending messages too fast. Wait a few seconds and try again.");
+        return null;
+      }
+      if (EVERYONE.test(text) && !this.allow(`everyone:${author.userId}`, 3, 10 * 60_000)) {
+        notify("@channel, @here and @everyone notify everyone, so they can be used 3 times in 10 minutes. Send it without the mention, or wait a little.");
+        return null;
+      }
+    }
+    // The client only says which file; its name, size and type come from the stored object, so a
+    // member can't attach a fake or oversized "attachment" (which also crashed the mobile app).
+    const attachment = rawAttachment ? await this.resolveAttachment(rawAttachment, author.userId) : null;
+    if (rawAttachment && !attachment) notify("That file couldn't be attached. Upload it again.");
     if (!text && !attachment && !alert) return null;
 
     const msg = this.store({
@@ -210,6 +249,30 @@ export class ChannelRoom extends DurableObject<Env> {
       }
     }
     return msg;
+  }
+
+  /** Counts an event; false if `max` already happened within the window. */
+  private allow(key: string, max: number, windowMs: number): boolean {
+    const now = Date.now();
+    const times = (this.recentEvents.get(key) ?? []).filter((t) => now - t < windowMs);
+    if (times.length >= max) {
+      this.recentEvents.set(key, times);
+      return false;
+    }
+    times.push(now);
+    this.recentEvents.set(key, times);
+    return true;
+  }
+
+  /** A file this person uploaded to this channel, described from R2; null for anything else. */
+  private async resolveAttachment(raw: unknown, userId: string): Promise<Attachment | null> {
+    const key = typeof raw === "object" && raw !== null ? (raw as { key?: unknown }).key : undefined;
+    if (typeof key !== "string") return null;
+    const match = FILE_KEY.exec(key);
+    if (!match || match[1] !== this.meta().id) return null;
+    const obj = await this.env.FILES.head(key);
+    if (!obj || obj.customMetadata?.uploadedBy !== userId) return null;
+    return { key, name: match[2], size: obj.size, contentType: obj.httpMetadata?.contentType ?? "application/octet-stream" };
   }
 
   private async checkQuota(userId: string, agent: AIAgent): Promise<string | null> {
@@ -402,7 +465,7 @@ export class ChannelRoom extends DurableObject<Env> {
       userId: r.user_id,
       userName: r.user_name,
       text: r.text,
-      attachment: r.attachment ? (JSON.parse(r.attachment) as Attachment) : null,
+      attachment: r.attachment ? validAttachment(JSON.parse(r.attachment)) : null,
       alert: r.alert ? (JSON.parse(r.alert) as AlertInfo) : null,
       ack: r.ack ? (JSON.parse(r.ack) as AckInfo) : null,
       createdAt: r.created_at,
@@ -467,4 +530,12 @@ export class ChannelRoom extends DurableObject<Env> {
     const online = [...seen].map(([userId, userName]) => ({ userId, userName }));
     this.broadcast({ type: "presence", online }, closing);
   }
+}
+
+/** Messages stored before attachments were checked could hold anything; show only well-formed ones. */
+function validAttachment(a: unknown): Attachment | null {
+  if (typeof a !== "object" || a === null) return null;
+  const { key, name, size, contentType } = a as Record<string, unknown>;
+  if (typeof key !== "string" || typeof name !== "string" || typeof size !== "number" || typeof contentType !== "string") return null;
+  return { key: key.slice(0, 300), name: name.slice(0, 120), size, contentType: contentType.slice(0, 100) };
 }

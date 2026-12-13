@@ -39,7 +39,7 @@ describe("sign-up is invite-only", () => {
   test("an invite link works once by default, then it's used up", async () => {
     const { code, url } = await w.api("/api/workspaces/default/invites", { token: owner.token, json: {} });
     assert.ok(url.endsWith(`/#invite=${code}`), "the code is in the #fragment, which is never sent to servers");
-    const info = await w.api(`/api/invites/${code}`);
+    const info = await w.api("/api/invites/lookup", { json: { code: code } });
     assert.equal(info.invite.workspace, "TeamChat");
     assert.equal(info.invite.role, "member");
 
@@ -54,7 +54,7 @@ describe("sign-up is invite-only", () => {
       raw: true,
     });
     assert.equal(again.status, 403);
-    assert.equal((await w.api(`/api/invites/${code}`, { raw: true })).status, 404);
+    assert.equal((await w.api("/api/invites/lookup", { json: { code: code }, raw: true })).status, 404);
   });
 
   test("a multi-use invite counts its uses; a duplicate email doesn't use one up", async () => {

@@ -56,7 +56,7 @@ Mention several at once (`@gemini @claude which is right?`) and each one answers
 
 Any channel can be an **alert channel**: open it in the web app, click **⚙**, and turn on **Alert channel**. Every message in it is then pushed to every member's phone. Critical and warning alerts use a separate high-priority notification channel on Android, and are time-sensitive on iOS, so they get through Focus modes.
 
-**Uptime monitors** (⚙ → Uptime monitors): the Worker checks each URL every minute from Cloudflare's network. A check fails on HTTP 4xx/5xx, a timeout (10 s), a connection error, or a missing keyword if you set one. After **2 failed checks in a row** it posts a critical **DOWN** alert, and when the URL responds again it posts **RESOLVED** with how long it was down. A long outage sends one alert, not one a minute. Up to 40 monitors are checked per minute.
+**Uptime monitors** (⚙ → Uptime monitors): the Worker checks each URL every minute from Cloudflare's network. A check fails on HTTP 4xx/5xx, a timeout (10 s), a connection error, or a missing keyword if you set one. After **2 failed checks in a row** it posts a critical **DOWN** alert, and when the URL responds again it posts **RESOLVED** with how long it was down. A long outage sends one alert, not one a minute. Up to 40 monitors are checked per minute, taking turns between workspaces, and a workspace can have up to 25 monitors and 50 heartbeats. Monitors can't check private, local or reserved addresses (`localhost`, `10.x`, `192.168.x`, `169.254.x`, …) or the TeamChat server itself; redirects are followed (up to 3) with the same check.
 
 **Heartbeats** (⚙ → Heartbeats): for jobs that run on a schedule, such as backups, cron jobs and queue workers. These fail silently, so nothing else would tell you. Each heartbeat has a secret URL and an expected schedule (for example "every 1 day, alert if 30 min late"). The job calls the URL each time it succeeds. If no call arrives in time, the channel gets a critical **missed its check-in** alert, and the next call posts **RESOLVED**. A job can also call `<url>/fail` (optionally POSTing its error output) to report a failure right away. GET, HEAD and POST all work. A crontab line that does both:
 
@@ -110,8 +110,10 @@ process.on("uncaughtException", async (err) => {
 Install it with a heartbeat (every 1 min, 3 min grace) and a webhook from ⚙:
 
 ```bash
-curl -fsSL https://YOUR-WORKER/agent/install.sh | sudo HEARTBEAT_URL='<heartbeat url>' WEBHOOK_URL='<webhook url>' SERVICES='nginx postgresql' CONTAINERS='app' bash
+curl -fsSL https://YOUR-WORKER/agent/install.sh | sudo SERVICES='nginx postgresql' CONTAINERS='app' bash
 ```
+
+It asks for the heartbeat and webhook URLs, so they stay out of your shell history and the process list. (For unattended installs, pass `HEARTBEAT_URL='…' WEBHOOK_URL='…'` the same way as `SERVICES`.) It only downloads the agent over HTTPS.
 
 Settings live in `/etc/teamchat-agent.conf`. Run `teamchat-agent --test` to send a test alert.
 
@@ -119,7 +121,7 @@ Treat a webhook URL like a password: anyone who has it can post to the channel. 
 
 ## Workspaces, roles and invites
 
-- **Sign-up is invite-only.** On a new deployment, the first account becomes the owner of the first workspace (with `SETUP_TOKEN` set, only if it signs up with that code). After that, nobody can sign up without an invite link. A workspace admin creates one under **People & invites** (role, how many uses, and expiry; default: one use, 7 days). Links look like `https://…/#invite=CODE`. The code is in the `#` part, which browsers never send to servers, and only its hash is stored. Invites can be revoked.
+- **Sign-up is invite-only.** On a new deployment, the first account becomes the owner of the first workspace (with `SETUP_TOKEN` set, only if it signs up with that code). After that, nobody can sign up without an invite link. A workspace admin creates one under **People & invites** (role, how many uses, and expiry; default: one use, 7 days). Links look like `https://…/#invite=CODE`. The code is in the `#` part, which browsers never send to servers; the app only sends it in a request body, never a URL, and only its hash is stored. Invites can be revoked.
 - **Several teams on one deployment.** Each workspace has its own channels, `#general`, people and DMs. People only see the members of workspaces they're in. Anyone can create a new workspace (the top-left menu on the web) and becomes its owner, unless the server sets `ALLOW_WORKSPACE_CREATION` to `"false"`. Someone with an account joins another workspace by opening its invite link while signed in, or pasting it into the app.
 - **Roles** (per workspace):
 
@@ -136,11 +138,14 @@ Treat a webhook URL like a password: anyone who has it can post to the channel. 
 ## Sessions and sign-in
 
 - A sign-in creates a **session**: a random token whose hash is stored in D1. It ends after **14 days without use**, or 90 days after sign-in, whichever comes first. Signing out revokes it on the server.
-- **Signed-in devices** (web sidebar) lists your sessions. Sign out one device (a lost phone), or everywhere except the current one.
-- The token is only accepted in the `Authorization` header, never in a URL, so it can't end up in logs. WebSockets (which browsers can't add headers to) use a **one-minute ticket** from `POST /api/channels/:id/ws-ticket`, tied to that channel and session. Files are fetched with the header, or opened through a **five-minute signed link** for that one file (`POST /api/files/link`).
+- **Signed-in devices** (web sidebar) lists your sessions. Sign out one device (a lost phone), or everywhere except the current one. Signing a session out also closes its open connections and stops its push notifications.
+- **Change password** (web sidebar) signs out every other session.
+- The token is only accepted in the `Authorization` header, never in a URL, so it can't end up in logs. WebSockets (which browsers can't add headers to) use a **one-minute ticket** from `POST /api/channels/:id/ws-ticket`, tied to that channel and session. Files are fetched with the header, or opened through a **two-minute signed link** for that one file, which stops working if the session that made it is signed out or leaves the channel (`POST /api/files/link`).
 - Uploaded files are served from the app's own domain, so they're treated as untrusted: only PNG, JPEG, GIF, WebP and plain text open in the browser, and everything else (HTML, SVG, PDF, …) downloads. Every file is also sent with a sandboxing Content-Security-Policy, so a script inside one can't run.
 - The web app is sent with a strict Content-Security-Policy (`worker/public/_headers`): only its own scripts run, and it can't be embedded in another site's frame.
-- Sign-in attempts are rate-limited (10 per 15 minutes per email, 30 per IP), as are sign-ups, invite lookups and webhook posts (120 a minute per webhook).
+- Sign-in attempts are rate-limited: 30 per 15 minutes per IP, and wrong passwords for one email (10 per 15 minutes from one IP, 100 an hour in total), so a stranger can't lock you out. Sign-ups, invite lookups, webhook posts and heartbeat failure reports (120 a minute each) are limited too.
+- In a channel, a person can send up to 20 messages in 10 seconds and use `@channel`/`@here`/`@everyone` 3 times in 10 minutes. AI replies have a server-wide daily ceiling (`AI_LIMIT_SERVER_PER_DAY`) on top of the per-person and per-workspace quotas.
+- Opening someone's invite link while signed in asks before joining their workspace.
 
 ## Tests
 
@@ -243,7 +248,7 @@ Push notifications don't work in Expo Go on Android. Tapping a notification open
 - **Search.** Use D1 FTS5, or index messages from the Durable Objects.
 - **Per-channel roles.** Roles are per workspace; a channel can't yet have its own admins.
 - **Deleting an account.** Removing someone from a workspace ends their access, but their messages stay in the channels. There's no self-service account deletion or data export yet.
-- **Password reset and email verification.** Both need an email provider; today an owner or admin has to remove and re-invite someone who forgets their password.
+- **Password reset and email verification.** Both need an email provider. You can change your password while signed in, but someone who forgets it has to be removed and re-invited by an owner or admin.
 
 ## Contributing
 

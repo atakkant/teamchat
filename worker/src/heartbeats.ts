@@ -77,10 +77,16 @@ export async function recordPing(env: Env, token: string, failed: boolean, messa
  */
 export async function checkHeartbeats(env: Env, now = Date.now()): Promise<void> {
   const { results } = await env.DB.prepare(
-    `SELECT id, channel_id, name, period_sec, grace_sec, status, last_ping, last_change, created_at
-     FROM heartbeats
-     WHERE status IN ('new', 'up')
-       AND ? > COALESCE(last_ping, created_at) + (period_sec + grace_sec) * 1000
+    // Overdue heartbeats, most overdue first, taking turns between workspaces so one can't crowd out the rest.
+    `SELECT id, channel_id, name, period_sec, grace_sec, status, last_ping, last_change, created_at FROM (
+       SELECT h.*, COALESCE(h.last_ping, h.created_at) + (h.period_sec + h.grace_sec) * 1000 AS due,
+              ROW_NUMBER() OVER (
+                PARTITION BY c.workspace_id ORDER BY COALESCE(h.last_ping, h.created_at) + (h.period_sec + h.grace_sec) * 1000
+              ) AS turn
+       FROM heartbeats h JOIN channels c ON c.id = h.channel_id
+       WHERE h.status IN ('new', 'up') AND ?1 > COALESCE(h.last_ping, h.created_at) + (h.period_sec + h.grace_sec) * 1000
+     )
+     ORDER BY turn, due
      LIMIT 100`,
   )
     .bind(now)

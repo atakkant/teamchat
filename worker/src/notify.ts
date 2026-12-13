@@ -81,32 +81,68 @@ async function recipientsFor(env: Env, job: NotifyJob): Promise<string[]> {
     .map((m) => m.id);
 }
 
+/**
+ * Push tokens of these people whose session is still signed in. D1 allows 100 bound parameters per
+ * query, so a big channel is looked up in batches (one query for everyone failed above 100 people).
+ */
+async function pushTokensFor(env: Env, userIds: string[]): Promise<{ token: string }[]> {
+  const tokens: { token: string }[] = [];
+  for (let i = 0; i < userIds.length; i += 90) {
+    const ids = userIds.slice(i, i + 90);
+    const { results } = await env.DB.prepare(
+      `SELECT p.token FROM push_tokens p LEFT JOIN sessions s ON s.id = p.session_id
+       WHERE p.user_id IN (${ids.map(() => "?").join(",")})
+         AND (p.session_id IS NULL OR (s.revoked_at IS NULL AND s.expires_at > ?))`,
+    )
+      .bind(...ids, Date.now())
+      .all<{ token: string }>();
+    tokens.push(...results);
+  }
+  return tokens;
+}
+
+/**
+ * Sends in chunks of 100 (Expo's limit). Throws, so the job is retried, only if nothing was sent:
+ * retrying after a partial failure would push the same message twice to the people already reached.
+ */
 async function sendExpoPushes(env: Env, messages: ExpoPushMessage[]): Promise<void> {
-  // Expo accepts up to 100 messages per request.
+  let sent = 0;
+  let lastError: unknown = null;
   for (let i = 0; i < messages.length; i += 100) {
     const chunk = messages.slice(i, i + 100);
-    const res = await fetch(EXPO_PUSH_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify(chunk),
-    });
-    if (!res.ok) throw new Error(`Expo push failed: ${res.status} ${await res.text()}`);
-
-    // Remove tokens for uninstalled apps so we stop sending to them.
-    const { data } = (await res.json()) as {
-      data: { status: "ok" | "error"; details?: { error?: string } }[];
-    };
-    data.forEach((ticket, idx) => {
-      if (ticket.status === "error") console.error("Expo push error", chunk[idx].to.slice(0, 30), JSON.stringify(ticket));
-    });
-    const dead = data
-      .map((ticket, idx) => (ticket.details?.error === "DeviceNotRegistered" ? chunk[idx].to : null))
-      .filter((t): t is string => t !== null);
-    if (dead.length) {
-      await env.DB.prepare(`DELETE FROM push_tokens WHERE token IN (${dead.map(() => "?").join(",")})`)
-        .bind(...dead)
-        .run();
+    try {
+      await sendExpoChunk(env, chunk);
+      sent++;
+    } catch (err) {
+      lastError = err;
+      console.error("Expo push chunk failed", err);
     }
+  }
+  if (!sent && lastError) throw lastError;
+}
+
+async function sendExpoChunk(env: Env, chunk: ExpoPushMessage[]): Promise<void> {
+  const res = await fetch(EXPO_PUSH_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(chunk),
+  });
+  if (!res.ok) throw new Error(`Expo push failed: ${res.status} ${await res.text()}`);
+
+  // Remove tokens for uninstalled apps so we stop sending to them.
+  const { data } = (await res.json()) as {
+    data: { status: "ok" | "error"; details?: { error?: string } }[];
+  };
+  data.forEach((ticket, idx) => {
+    if (ticket.status === "error") console.error("Expo push error", chunk[idx].to.slice(0, 30), JSON.stringify(ticket));
+  });
+  const dead = data
+    .map((ticket, idx) => (ticket.details?.error === "DeviceNotRegistered" ? chunk[idx].to : null))
+    .filter((t): t is string => t !== null);
+  if (dead.length) {
+    await env.DB.prepare(`DELETE FROM push_tokens WHERE token IN (${dead.map(() => "?").join(",")})`)
+      .bind(...dead)
+      .run();
   }
 }
 
@@ -120,11 +156,7 @@ export async function handleNotifyBatch(batch: MessageBatch<NotifyJob>, env: Env
         continue;
       }
 
-      const { results: tokens } = await env.DB.prepare(
-        `SELECT token FROM push_tokens WHERE user_id IN (${userIds.map(() => "?").join(",")})`,
-      )
-        .bind(...userIds)
-        .all<{ token: string }>();
+      const tokens = await pushTokensFor(env, userIds);
 
       const alert = job.message.alert;
       let push: Omit<ExpoPushMessage, "to">;
@@ -171,9 +203,12 @@ export async function runReminders(env: Env, now = Date.now()): Promise<void> {
   const { results } = await env.DB.prepare(
     `SELECT p.message_id, p.channel_id, p.source_id, p.alert_key, p.title, p.text, p.source_name, p.created_at, p.repeats,
             c.name AS channel_name, c.kind AS channel_kind
-     FROM pending_alerts p JOIN channels c ON c.id = p.channel_id
-     WHERE p.acked_at IS NULL AND p.last_notified <= ? AND p.repeats < ?
-     ORDER BY p.created_at LIMIT 50`,
+     FROM (
+       SELECT p.*, ROW_NUMBER() OVER (PARTITION BY c.workspace_id ORDER BY p.created_at) AS turn
+       FROM pending_alerts p JOIN channels c ON c.id = p.channel_id
+       WHERE p.acked_at IS NULL AND p.last_notified <= ? AND p.repeats < ?
+     ) p JOIN channels c ON c.id = p.channel_id
+     ORDER BY p.turn, p.created_at LIMIT 50`,
   )
     .bind(now - REMIND_EVERY_MS, MAX_REMINDERS)
     .all<{

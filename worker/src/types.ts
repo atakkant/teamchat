@@ -20,6 +20,7 @@ export interface Env {
   AI_LIMIT_PER_DAY?: string;
   AI_LIMIT_CLAUDE_PER_DAY?: string;
   AI_LIMIT_WORKSPACE_PER_DAY?: string;
+  AI_LIMIT_SERVER_PER_DAY?: string;
 }
 
 export interface Attachment {

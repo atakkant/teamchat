@@ -19,6 +19,14 @@ export async function hit(env: Env, key: string, limit: number, windowMs: number
   return row !== null;
 }
 
+/** True if `limit` events were already counted in the current window (counts nothing itself). */
+export async function isLimited(env: Env, key: string, limit: number, windowMs: number, now = Date.now()): Promise<boolean> {
+  const row = await env.DB.prepare(`SELECT count FROM rate_limits WHERE key = ?`)
+    .bind(`${key}:${Math.floor(now / windowMs)}`)
+    .first<{ count: number }>();
+  return (row?.count ?? 0) >= limit;
+}
+
 /** Gives back one event (used when a later check in the same request fails). */
 async function refund(env: Env, key: string, windowMs: number, now: number): Promise<void> {
   await env.DB.prepare(`UPDATE rate_limits SET count = count - 1 WHERE key = ? AND count > 0`)
@@ -48,6 +56,8 @@ export function aiLimits(env: Env) {
     perDay: num(env.AI_LIMIT_PER_DAY, 50),
     claudePerDay: num(env.AI_LIMIT_CLAUDE_PER_DAY, 20),
     workspacePerDay: num(env.AI_LIMIT_WORKSPACE_PER_DAY, 300),
+    // A ceiling for the whole server, so many accounts or workspaces can't add up to an unbounded bill.
+    serverPerDay: num(env.AI_LIMIT_SERVER_PER_DAY, 1000),
   };
 }
 
@@ -88,6 +98,12 @@ export async function takeAIQuota(
     limit: l.workspacePerDay,
     window: DAY,
     message: `This workspace has used its ${l.workspacePerDay} AI requests for today. The limit resets at midnight UTC.`,
+  });
+  checks.push({
+    key: `ai:server:day`,
+    limit: l.serverPerDay,
+    window: DAY,
+    message: `The AI teammates have reached this server's limit for today. The limit resets at midnight UTC.`,
   });
 
   const taken: typeof checks = [];

@@ -124,8 +124,9 @@ export async function api<T>(
  * because URLs end up in logs.
  */
 export async function socketUrl(channelId: string, token: string): Promise<string> {
-  const { ticket } = await api<{ ticket: string }>(`/api/channels/${channelId}/ws-ticket`, token, { method: "POST" });
-  return `${server.replace(/^http/, "ws")}/api/channels/${channelId}/ws?ticket=${encodeURIComponent(ticket)}`;
+  const id = encodeURIComponent(channelId);
+  const { ticket } = await api<{ ticket: string }>(`/api/channels/${id}/ws-ticket`, token, { method: "POST" });
+  return `${server.replace(/^http/, "ws")}/api/channels/${id}/ws?ticket=${encodeURIComponent(ticket)}`;
 }
 
 /** For <Image>: the file URL plus the session header (React Native can send headers for images). */
@@ -136,7 +137,7 @@ export function fileSource(key: string, token: string) {
   };
 }
 
-/** A five-minute link to one file, for opening it in the browser or another app. */
+/** A two-minute link to one file, for opening it in the browser or another app. */
 export async function fileLink(key: string, token: string): Promise<string> {
   const { url } = await api<{ url: string }>("/api/files/link", token, { json: { key } });
   return url;
@@ -144,7 +145,7 @@ export async function fileLink(key: string, token: string): Promise<string> {
 
 /** Marks a critical/warning alert as handled: stops the repeat pushes and shows everyone who is on it. */
 export function acknowledgeAlert(token: string, channelId: string, messageId: string) {
-  return api<{ ack: AckInfo; alreadyAcked: boolean }>(`/api/channels/${channelId}/messages/${messageId}/ack`, token, {
+  return api<{ ack: AckInfo; alreadyAcked: boolean }>(`/api/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}/ack`, token, {
     method: "POST",
   });
 }

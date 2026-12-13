@@ -31,7 +31,8 @@ async function api(path, opts = {}) {
 }
 
 // ---------- Auth ----------
-// Invite links look like https://…/#invite=CODE. The code is in the #fragment, so it never reaches server logs.
+// Invite links look like https://…/#invite=CODE. The code is in the #fragment and is only ever sent in a
+// request body, so it doesn't reach server logs.
 function inviteFromUrl() {
   const m = location.hash.match(/invite=([A-Za-z0-9_-]{20,})/);
   return m ? m[1] : null;
@@ -67,7 +68,7 @@ async function showAuth() {
   if (invite) {
     $("invite-input").value = invite;
     try {
-      const { invite: info } = await api(`/api/invites/${invite}`);
+      const { invite: info } = await api("/api/invites/lookup", { method: "POST", json: { code: invite } });
       $("invite-banner").textContent =
         info.role === "owner"
           ? `This is the setup link for ${info.workspace}. Create the first account: you'll own this TeamChat and invite your team.`
@@ -157,11 +158,12 @@ const ui = {
           input.checked = !!f.value;
           label.append(input, f.label);
         } else {
-          input.type = "text";
+          input.type = f.type === "password" ? "password" : "text";
+          if (f.autocomplete) input.autocomplete = f.autocomplete;
           input.value = f.value ?? "";
           input.placeholder = f.placeholder ?? "";
           input.required = f.required ?? true;
-          input.autocomplete = "off";
+          input.autocomplete ||= "off";
           label.append(f.label, input);
         }
         form.append(label);
@@ -202,12 +204,12 @@ const ui = {
         const values = {};
         for (const f of fields) {
           const input = form.elements[f.name];
-          values[f.name] = f.type === "checkbox" ? input.checked : input.value.trim();
+          values[f.name] = f.type === "checkbox" ? input.checked : f.type === "password" ? input.value : input.value.trim();
         }
         finish(values);
       };
       dlg.showModal();
-      form.querySelector("input[type=text]")?.focus();
+      form.querySelector("input[type=text], input[type=password]")?.focus();
       if (!fields.length) ok.focus();
     });
   },
@@ -512,7 +514,7 @@ async function connect() {
   ws.onclose = (e) => {
     if (state.ws !== ws || state.current?.id !== channelId) return; // we switched channels on purpose
     if (e.code === 4003) {
-      ui.toast("You were removed from this workspace", "error");
+      ui.toast(e.reason === "Signed out" ? "This device was signed out" : "You were removed from this workspace", "error");
       return setTimeout(() => location.reload(), 1500);
     }
     retry();
@@ -686,7 +688,7 @@ async function loadImage(img, key) {
   }
 }
 
-// Opening a file uses a five-minute signed link for that one file.
+// Opening a file uses a two-minute signed link for that one file.
 // Must match INLINE_FILE_TYPES in worker/src/index.ts: the server sends every other type as a
 // download, so an <img> for it would show up broken (SVG, HEIC, ...).
 const PREVIEW_IMAGE_TYPES = /^image\/(png|jpeg|gif|webp)(;|$)/;
@@ -1100,7 +1102,7 @@ $("test-alert").onclick = async () => {
 // ---------- People & invites ----------
 const ROLE_LABEL = { owner: "Owner", admin: "Admin", member: "Member" };
 
-/** Shows a person's profile. The server includes their email only if you may see it (see /members/:id). */
+/** Shows a person's profile: name, role, email and when they joined. */
 async function showProfile(userId) {
   const { profile: p } = await api(`/api/workspaces/${state.workspaceId}/members/${encodeURIComponent(userId)}`);
   $("profile-avatar").textContent = initials(p.name);
@@ -1283,6 +1285,34 @@ $("open-sessions").onclick = async () => {
   await loadSessions();
 };
 $("sessions-close").onclick = () => $("sessions-dialog").close();
+
+$("change-password").onclick = async () => {
+  let error = "";
+  for (;;) {
+    const v = await ui.form({
+      title: "Change password",
+      text: error || "Your other devices will be signed out.",
+      fields: [
+        { name: "current", label: "Current password", type: "password", autocomplete: "current-password" },
+        { name: "password", label: "New password", type: "password", autocomplete: "new-password", hint: "At least 8 characters" },
+        { name: "confirm", label: "New password again", type: "password", autocomplete: "new-password" },
+      ],
+      submit: "Change password",
+    });
+    if (!v) return;
+    if (v.password !== v.confirm) {
+      error = "The new passwords don't match.";
+      continue;
+    }
+    try {
+      const { revoked } = await api("/api/auth/password", { method: "POST", json: { current: v.current, password: v.password } });
+      ui.toast(revoked ? `Password changed. Signed out ${revoked} other session${revoked === 1 ? "" : "s"}.` : "Password changed.");
+      return;
+    } catch (err) {
+      error = err.message;
+    }
+  }
+};
 $("revoke-others").onclick = async () => {
   const { revoked } = await api("/api/auth/sessions/revoke-others", { method: "POST" });
   $("sessions-status").textContent = `Signed out ${revoked} other session${revoked === 1 ? "" : "s"}.`;
@@ -1356,11 +1386,19 @@ async function start() {
   if ("Notification" in window && Notification.permission === "default") Notification.requestPermission();
   const invite = inviteFromUrl();
   if (invite) {
-    // Signed in already and opened an invite link: join that workspace.
+    // Signed in already and opened an invite link: ask first, so a link from a stranger can't add you
+    // to their workspace without you noticing.
     clearInviteFromUrl();
     try {
-      await acceptInvite(invite);
-      return;
+      const { invite: info } = await api("/api/invites/lookup", { method: "POST", json: { code: invite } });
+      const as = info.role === "admin" ? "an admin" : "a member";
+      const join = await ui.confirm(`Join ${info.workspace}?`, `This invite link adds you to ${info.workspace} as ${as}, signed in as ${state.user.name}.`, {
+        submit: "Join workspace",
+      });
+      if (join) {
+        await acceptInvite(invite);
+        return;
+      }
     } catch (err) {
       ui.toast(err.message, "error");
     }

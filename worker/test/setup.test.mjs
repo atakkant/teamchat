@@ -29,7 +29,7 @@ describe("SETUP_TOKEN", () => {
   });
 
   test("the setup link shows as an owner invite until it's used", async () => {
-    const { invite } = await w.api(`/api/invites/${SETUP_TOKEN}`);
+    const { invite } = await w.api("/api/invites/lookup", { json: { code: SETUP_TOKEN } });
     assert.equal(invite.role, "owner");
   });
 
@@ -43,7 +43,7 @@ describe("SETUP_TOKEN", () => {
 
   test("after that, the setup code is useless", async () => {
     assert.equal((await signup(SETUP_TOKEN)).status, 403);
-    assert.equal((await w.api(`/api/invites/${SETUP_TOKEN}`, { raw: true })).status, 404);
+    assert.equal((await w.api("/api/invites/lookup", { json: { code: SETUP_TOKEN }, raw: true })).status, 404);
   });
 
   test("ALLOW_WORKSPACE_CREATION=false stops anyone creating workspaces", async () => {

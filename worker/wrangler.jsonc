@@ -54,12 +54,14 @@
     "GEMINI_MODEL": "gemini-flash-latest",
     // @llama: any text-generation model from https://developers.cloudflare.com/workers-ai/models/
     "WORKERS_AI_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
-    // AI quotas: how many AI replies one person can ask for, and how many a whole workspace gets.
+    // AI quotas: how many AI replies one person can ask for, how many a whole workspace gets, and a
+    // ceiling for the whole server.
     // Days are UTC days. Claude has its own lower limit because it's the most expensive model.
     "AI_LIMIT_PER_MINUTE": "5",
     "AI_LIMIT_PER_DAY": "50",
     "AI_LIMIT_CLAUDE_PER_DAY": "20",
     "AI_LIMIT_WORKSPACE_PER_DAY": "300",
+    "AI_LIMIT_SERVER_PER_DAY": "1000",
     // "false" stops members creating their own workspaces on this server.
     "ALLOW_WORKSPACE_CREATION": "true"
   },

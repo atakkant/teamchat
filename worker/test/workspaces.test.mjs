@@ -20,7 +20,7 @@ describe("roles: alert settings and integrations need an admin", () => {
     } = await w.api("/api/channels", { token: owner.token, json: { name: "alerts", kind: "public" } }));
     await w.api(`/api/channels/${channelId}/join`, { token: member.token, method: "POST" });
     await w.api(`/api/channels/${channelId}/join`, { token: admin.token, method: "POST" });
-    monitorId = (await w.api(`/api/channels/${channelId}/monitors`, { token: admin.token, json: { name: "Site", url: "http://127.0.0.1:1/" } })).monitor.id;
+    monitorId = (await w.api(`/api/channels/${channelId}/monitors`, { token: admin.token, json: { name: "Site", url: "http://example.invalid/" } })).monitor.id;
     hookId = (await w.api(`/api/channels/${channelId}/webhooks`, { token: admin.token, json: { name: "Prod" } })).webhook.id;
     beatId = (await w.api(`/api/channels/${channelId}/heartbeats`, { token: admin.token, json: { name: "Backup", periodSec: 3600, graceSec: 300 } })).heartbeat.id;
   });
@@ -87,7 +87,7 @@ describe("roles: managing people", () => {
     assert.equal(members.find((m) => m.id === extra.user.id).role, "admin");
     assert.ok(members.every((m) => "email" in m), "admins see emails");
     const asMember = await w.api("/api/workspaces/default/members", { token: member.token });
-    assert.ok(asMember.members.every((m) => !("email" in m)), "members don't see emails");
+    assert.ok(asMember.members.every((m) => m.email), "members see emails too");
   });
 
   test("the last owner can't be demoted or leave", async () => {
@@ -165,23 +165,21 @@ describe("workspaces are separate teams", () => {
 });
 
 describe("profiles", () => {
-  test("a profile shows the email to admins, to yourself, and to people you have a DM with", async () => {
+  test("anyone in the workspace sees a person's profile, including their email", async () => {
     const pat = await invitePerson(w, owner, "default", { name: "Pat" });
     const quinn = await invitePerson(w, owner, "default", { name: "Quinn" });
-    const profile = (token, id) => w.api(`/api/workspaces/default/members/${id}`, { token }).then((r) => r.profile);
-
-    const asStranger = await profile(quinn.token, pat.user.id);
-    assert.equal(asStranger.name, "Pat");
-    assert.equal(asStranger.role, "member");
-    assert.ok(!("email" in asStranger), "no shared DM, so no email");
-    assert.ok((await profile(admin.token, pat.user.id)).email, "admins see it");
-    assert.ok((await profile(pat.token, pat.user.id)).email, "you see your own");
-
-    await w.api("/api/dms", { token: quinn.token, json: { userId: pat.user.id, workspaceId: "default" } });
-    assert.ok((await profile(quinn.token, pat.user.id)).email, "Quinn has a DM with Pat");
-    assert.ok((await profile(pat.token, quinn.user.id)).email, "and the other way round");
+    const p = (await w.api(`/api/workspaces/default/members/${pat.user.id}`, { token: quinn.token })).profile;
+    assert.equal(p.name, "Pat");
+    assert.equal(p.role, "member");
+    assert.equal(p.email, pat.user.email);
 
     const r = await w.api(`/api/workspaces/default/members/nobody`, { token: quinn.token, raw: true });
     assert.equal(r.status, 404);
+  });
+
+  test("people outside the workspace can't read profiles", async () => {
+    const { workspace } = await w.api("/api/workspaces", { token: owner.token, json: { name: "Elsewhere" } });
+    const r = await w.api(`/api/workspaces/${workspace.id}/members/${owner.user.id}`, { token: member.token, raw: true });
+    assert.equal(r.status, 403);
   });
 });

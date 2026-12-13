@@ -1,7 +1,7 @@
 import { bearerToken, hashPassword, signValue, verifyPassword, verifyValue } from "./auth";
-import { checkUrl, newToken, parseAlertPayload, postAlert, runMonitors, sha256Hex } from "./alerts";
+import { InvalidAlertJson, checkUrl, monitorUrlProblem, newToken, parseAlertPayload, postAlert, runMonitors, sha256Hex } from "./alerts";
 import { checkHeartbeats, recordPing } from "./heartbeats";
-import { cleanupLimits, hit } from "./limits";
+import { cleanupLimits, hit, isLimited } from "./limits";
 import { handleNotifyBatch, runReminders } from "./notify";
 import {
   authenticate,
@@ -20,7 +20,7 @@ export { ChannelRoom } from "./channel";
 const MAX_WEBHOOK_BODY = 64 * 1024;
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 const WS_TICKET_TTL_MS = 60_000;
-const FILE_LINK_TTL_MS = 5 * 60_000;
+const FILE_LINK_TTL_MS = 2 * 60_000;
 const DEFAULT_WORKSPACE = "default";
 
 export class HttpError extends Error {
@@ -47,6 +47,13 @@ async function body<T>(req: Request): Promise<T> {
 
 function clientIp(req: Request): string {
   return req.headers.get("CF-Connecting-IP") ?? "local";
+}
+
+let dummyHash: Promise<string> | null = null;
+/** A real password hash of nothing in particular, to spend the same time on unknown emails. */
+function dummyPasswordHash(): Promise<string> {
+  dummyHash ??= hashPassword(crypto.randomUUID());
+  return dummyHash;
 }
 
 async function limit(env: Env, key: string, max: number, windowMs: number, message: string) {
@@ -119,15 +126,32 @@ async function joinWorkspace(env: Env, workspaceId: string, userId: string, role
   ]);
 }
 
-/** Closes someone's open WebSockets in these channels (after they were removed from the workspace). */
-async function kickFromChannels(env: Env, userId: string, channelIds: string[]): Promise<void> {
+/**
+ * Closes someone's open WebSockets in these channels: all of them (removed from the workspace), one
+ * session's (signed out), or all but one session's ("sign out everywhere else").
+ */
+async function kickFromChannels(
+  env: Env,
+  userId: string,
+  channelIds: string[],
+  opts: { session?: string; keepSession?: string } = {},
+): Promise<void> {
+  const headers: Record<string, string> = { "X-Kick-User": userId };
+  if (opts.session) headers["X-Kick-Session"] = opts.session;
+  if (opts.keepSession) headers["X-Keep-Session"] = opts.keepSession;
   await Promise.all(
     channelIds.map((id) =>
       env.CHANNEL.get(env.CHANNEL.idFromName(id))
-        .fetch("https://channel/kick", { method: "POST", headers: { "X-Kick-User": userId } })
+        .fetch("https://channel/kick", { method: "POST", headers })
         .catch(() => {}),
     ),
   );
+}
+
+/** A revoked session's live connections must end too, or a stolen token keeps reading the channels. */
+async function kickSessions(env: Env, userId: string, opts: { session?: string; keepSession?: string }): Promise<void> {
+  const { results } = await env.DB.prepare(`SELECT channel_id FROM memberships WHERE user_id = ?`).bind(userId).all<{ channel_id: string }>();
+  await kickFromChannels(env, userId, results.map((r) => r.channel_id), opts);
 }
 
 // ---------- Channels ----------
@@ -161,6 +185,49 @@ async function requireChannelAdmin(env: Env, channelId: string, userId: string):
   return ch;
 }
 
+// Every workspace shares the cron's per-minute capacity (see alerts.ts), so one workspace can't add
+// thousands of checks and make everyone else's alerts late.
+const MAX_MONITORS_PER_WORKSPACE = 25;
+const MAX_HEARTBEATS_PER_WORKSPACE = 50;
+const MAX_WORKSPACES_PER_USER = 10;
+const MAX_PUSH_TOKENS_PER_USER = 10;
+const LAST_OWNER = "A workspace needs at least one owner. Make someone else an owner first.";
+
+async function underWorkspaceCap(env: Env, table: "monitors" | "heartbeats", workspaceId: string, max: number, what: string) {
+  const row = await env.DB.prepare(
+    `SELECT COUNT(*) AS n FROM ${table} t JOIN channels c ON c.id = t.channel_id WHERE c.workspace_id = ?`,
+  )
+    .bind(workspaceId)
+    .first<{ n: number }>();
+  if ((row?.n ?? 0) >= max) throw new HttpError(403, `A workspace can have up to ${max} ${what}`);
+}
+
+/** Reads a request body, refusing it (413) past `max` bytes without reading the rest. */
+async function readCapped(req: Request, max: number): Promise<string> {
+  if (Number(req.headers.get("Content-Length") ?? 0) > max) throw new HttpError(413, `Payload too large (${Math.round(max / 1024)} KB max)`);
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel().catch(() => {});
+      throw new HttpError(413, `Payload too large (${Math.round(max / 1024)} KB max)`);
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(size);
+  let offset = 0;
+  for (const c of chunks) {
+    all.set(c, offset);
+    offset += c.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
 /** Forwards a request to the channel's Durable Object with the verified identity attached. */
 function toChannel(env: Env, channel: ChannelRow, user: SessionUser, path: string, init: RequestInit = {}) {
   const stub = env.CHANNEL.get(env.CHANNEL.idFromName(channel.id));
@@ -168,6 +235,7 @@ function toChannel(env: Env, channel: ChannelRow, user: SessionUser, path: strin
   headers.delete("Authorization");
   headers.set("X-User-Id", user.sub);
   headers.set("X-User-Name", user.name);
+  headers.set("X-Session-Id", user.sid);
   headers.set("X-Channel-Id", channel.id);
   headers.set("X-Channel-Name", channel.name);
   headers.set("X-Channel-Kind", channel.kind);
@@ -315,29 +383,44 @@ async function route(req: Request, env: Env): Promise<Response> {
     const { email, password } = await body<{ email: string; password: string }>(req);
     const cleanEmail = (email ?? "").trim().toLowerCase();
     const tooMany = "Too many sign-in attempts. Wait 15 minutes and try again.";
-    await limit(env, `login:ip:${clientIp(req)}`, 30, 15 * 60_000, tooMany);
-    await limit(env, `login:email:${cleanEmail}`, 10, 15 * 60_000, tooMany);
+    const ip = clientIp(req);
+    await limit(env, `login:ip:${ip}`, 30, 15 * 60_000, tooMany);
+    // Only wrong passwords count towards an account's limits, per address and in total. Someone
+    // guessing from one place is stopped quickly, without letting a stranger lock you out by
+    // typing wrong passwords for your email from their own computer.
+    const failKeys = [
+      { key: `login:fail:${cleanEmail}:${ip}`, max: 10, window: 15 * 60_000 },
+      { key: `login:fail:${cleanEmail}`, max: 100, window: 3600_000 },
+    ];
+    for (const f of failKeys) if (await isLimited(env, f.key, f.max, f.window)) throw new HttpError(429, tooMany);
     const user = await env.DB.prepare(`SELECT id, name, email, password_hash FROM users WHERE email = ?`)
       .bind(cleanEmail)
       .first<{ id: string; name: string; email: string; password_hash: string }>();
-    if (!user || !(await verifyPassword(password ?? "", user.password_hash))) {
+    // Check a password even for unknown emails, so the response time doesn't tell which emails have accounts.
+    const ok = await verifyPassword(password ?? "", user?.password_hash ?? (await dummyPasswordHash()));
+    if (!user || !ok) {
+      for (const f of failKeys) await hit(env, f.key, f.max, f.window);
       throw new HttpError(401, "Wrong email or password");
     }
     return sessionResponse(env, req, { id: user.id, name: user.name, email: user.email });
   }
 
   // Lets the sign-up page show which workspace an invite is for.
-  if ((m = path.match(/^\/api\/invites\/([A-Za-z0-9_-]{20,})$/)) && method === "GET") {
+  // What an invite link is for, before you accept it. The code goes in the body, not the URL, so it
+  // doesn't end up in request logs (the setup token is looked up here too).
+  if (path === "/api/invites/lookup" && method === "POST") {
     await limit(env, `invite-lookup:ip:${clientIp(req)}`, 60, 15 * 60_000, "Too many requests. Try again later.");
+    const { code } = await body<{ code: string }>(req);
+    if (typeof code !== "string" || !/^[A-Za-z0-9_-]{20,200}$/.test(code)) throw new HttpError(404, "This invite link is invalid, expired or already used");
     const inv = await env.DB.prepare(
       `SELECT w.name AS workspace, i.role, i.expires_at AS expiresAt FROM invites i JOIN workspaces w ON w.id = i.workspace_id
        WHERE i.token_hash = ? AND i.revoked_at IS NULL AND i.expires_at > ? AND i.uses < i.max_uses`,
     )
-      .bind(await sha256Hex(m[1]), Date.now())
+      .bind(await sha256Hex(code), Date.now())
       .first();
     if (!inv) {
       // The setup link (#invite=SETUP_TOKEN) works until the first account exists.
-      if ((await isSetupToken(env, m[1])) && !(await env.DB.prepare(`SELECT 1 FROM users LIMIT 1`).first())) {
+      if ((await isSetupToken(env, code)) && !(await env.DB.prepare(`SELECT 1 FROM users LIMIT 1`).first())) {
         const ws = await env.DB.prepare(`SELECT name FROM workspaces WHERE id = ?`).bind(DEFAULT_WORKSPACE).first<{ name: string }>();
         return json({ invite: { workspace: ws?.name ?? "TeamChat", role: "owner", expiresAt: null } });
       }
@@ -354,9 +437,14 @@ async function route(req: Request, env: Env): Promise<Response> {
       .first<{ id: string; channel_id: string; name: string }>();
     if (!hook) throw new HttpError(404, "Unknown webhook");
     await limit(env, `hook:${hook.id}`, 120, 60_000, "Too many alerts from this webhook (120 per minute max)");
-    const raw = await req.text();
-    if (raw.length > MAX_WEBHOOK_BODY) throw new HttpError(413, "Payload too large (64 KB max)");
-    const parsed = parseAlertPayload(req.headers.get("Content-Type") ?? "", raw);
+    const raw = await readCapped(req, MAX_WEBHOOK_BODY);
+    let parsed: ReturnType<typeof parseAlertPayload>;
+    try {
+      parsed = parseAlertPayload(req.headers.get("Content-Type") ?? "", raw);
+    } catch (err) {
+      if (err instanceof InvalidAlertJson) throw new HttpError(400, err.message);
+      throw err;
+    }
     if (!parsed.title && !parsed.text) throw new HttpError(400, "Empty alert");
     await postAlert(
       env,
@@ -372,7 +460,9 @@ async function route(req: Request, env: Env): Promise<Response> {
   // ---------- Heartbeat pings (authenticated by the secret in the URL) ----------
   // GET, HEAD or POST all work, so `curl <url>` from a cron line is enough.
   if ((m = path.match(/^\/api\/beat\/([A-Za-z0-9_-]{20,})(\/fail)?$/))) {
-    const raw = method === "POST" ? (await req.text()).slice(0, MAX_WEBHOOK_BODY) : "";
+    // Each /fail is a critical alert with reminders, so limit them like webhook posts.
+    if (m[2]) await limit(env, `beat-fail:${await sha256Hex(m[1])}`, 120, 60_000, "Too many failure reports (120 per minute max)");
+    const raw = method === "POST" ? await readCapped(req, MAX_WEBHOOK_BODY) : "";
     const known = await recordPing(env, m[1], !!m[2], raw);
     if (!known) throw new HttpError(404, "Unknown heartbeat");
     return method === "HEAD" ? new Response(null) : json({ ok: true });
@@ -394,13 +484,16 @@ async function route(req: Request, env: Env): Promise<Response> {
     return toChannel(env, ch, me, "/ws", { headers: req.headers });
   }
 
-  // ---------- Files: a signed five-minute link (for downloads and <img> tags), or the session header ----------
+  // ---------- Files: a signed two-minute link (for downloads and <img> tags), or the session header ----------
   if ((m = path.match(/^\/api\/files\/(.+)$/)) && method === "GET") {
     const key = decodeURIComponent(m[1]);
     const sig = url.searchParams.get("sig");
     if (sig) {
-      const link = await verifyValue<{ t: string; key: string; exp: number }>(sig, env.JWT_SECRET);
-      if (link?.t !== "file" || link.key !== key) throw new HttpError(403, "This file link has expired");
+      const link = await verifyValue<{ t: string; key: string; sid?: string; exp: number }>(sig, env.JWT_SECRET);
+      if (link?.t !== "file" || link.key !== key || !link.sid) throw new HttpError(403, "This file link has expired");
+      const owner = await sessionById(env, link.sid);
+      if (!owner) throw new HttpError(403, "This file link has expired");
+      await requireMember(env, key.split("/")[0], owner.sub); // still in the channel
     } else {
       const me = await requireUser(req, env);
       await requireMember(env, key.split("/")[0], me.sub); // files are scoped to their channel
@@ -428,7 +521,23 @@ async function route(req: Request, env: Env): Promise<Response> {
 
   if (path === "/api/auth/logout" && method === "POST") {
     await revokeSession(env, me.sub, me.sid);
+    await kickSessions(env, me.sub, { session: me.sid });
     return json({ ok: true });
+  }
+
+  if (path === "/api/auth/password" && method === "POST") {
+    const { current, password } = await body<{ current: string; password: string }>(req);
+    await limit(env, `password-change:${me.sub}`, 10, 3600_000, "Too many attempts. Try again in an hour.");
+    if (typeof password !== "string" || password.length < 8) throw new HttpError(400, "Password must be at least 8 characters");
+    const row = await env.DB.prepare(`SELECT password_hash FROM users WHERE id = ?`).bind(me.sub).first<{ password_hash: string }>();
+    if (!row || !(await verifyPassword(typeof current === "string" ? current : "", row.password_hash))) {
+      throw new HttpError(400, "Your current password is wrong");
+    }
+    await env.DB.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).bind(await hashPassword(password), me.sub).run();
+    // Whoever knew the old password is signed out everywhere else.
+    const revoked = await revokeAllSessions(env, me.sub, me.sid);
+    await kickSessions(env, me.sub, { keepSession: me.sid });
+    return json({ ok: true, revoked });
   }
 
   if (path === "/api/auth/sessions" && method === "GET") {
@@ -438,11 +547,13 @@ async function route(req: Request, env: Env): Promise<Response> {
 
   if (path === "/api/auth/sessions/revoke-others" && method === "POST") {
     const revoked = await revokeAllSessions(env, me.sub, me.sid);
+    await kickSessions(env, me.sub, { keepSession: me.sid });
     return json({ ok: true, revoked });
   }
 
   if ((m = path.match(/^\/api\/auth\/sessions\/([^/]+)$/)) && method === "DELETE") {
     if (!(await revokeSession(env, me.sub, m[1]))) throw new HttpError(404, "Session not found");
+    await kickSessions(env, me.sub, { session: m[1] });
     return json({ ok: true });
   }
 
@@ -470,6 +581,9 @@ async function route(req: Request, env: Env): Promise<Response> {
   if (path === "/api/workspaces" && method === "POST") {
     if (!workspaceCreationAllowed(env)) throw new HttpError(403, "Creating workspaces is turned off on this server");
     await limit(env, `ws-create:${me.sub}`, 5, 86400_000, "You can create 5 workspaces a day");
+    // Monitors and heartbeats are capped per workspace, so cap how many workspaces one person owns too.
+    const owned = await env.DB.prepare(`SELECT COUNT(*) AS n FROM workspaces WHERE created_by = ?`).bind(me.sub).first<{ n: number }>();
+    if ((owned?.n ?? 0) >= MAX_WORKSPACES_PER_USER) throw new HttpError(403, `You can create up to ${MAX_WORKSPACES_PER_USER} workspaces`);
     const { name } = await body<{ name: string }>(req);
     const wsName = cleanWorkspaceName(name);
     const id = crypto.randomUUID();
@@ -507,7 +621,8 @@ async function route(req: Request, env: Env): Promise<Response> {
   if ((m = path.match(/^\/api\/workspaces\/([^/]+)\/members$/)) && method === "GET") {
     const ws = await requireWorkspace(env, m[1], me.sub);
     const { results } = await env.DB.prepare(
-      `SELECT u.id, u.name, ${isAdmin(ws.role) ? "u.email," : ""} wm.role, wm.joined_at AS joinedAt
+      // Everyone in a workspace can see each other's email (as in most team chat apps).
+      `SELECT u.id, u.name, u.email, wm.role, wm.joined_at AS joinedAt
        FROM workspace_members wm JOIN users u ON u.id = wm.user_id WHERE wm.workspace_id = ? ORDER BY u.name`,
     )
       .bind(ws.id)
@@ -515,8 +630,8 @@ async function route(req: Request, env: Env): Promise<Response> {
     return json({ members: results, role: ws.role });
   }
 
-  // One person's profile, shown when you click their avatar. The email is shown to admins (as in the
-  // member list), to the person themselves, and to someone who has a direct message with them.
+  // One person's profile, shown when you click their avatar. Like the member list, it includes the
+  // email: everyone in a workspace can see each other's.
   if ((m = path.match(/^\/api\/workspaces\/([^/]+)\/members\/([^/]+)$/)) && method === "GET") {
     const ws = await requireWorkspace(env, m[1], me.sub);
     const target = await env.DB.prepare(
@@ -526,13 +641,7 @@ async function route(req: Request, env: Env): Promise<Response> {
       .bind(ws.id, m[2])
       .first<{ id: string; name: string; email: string; role: Role; joinedAt: number }>();
     if (!target) throw new HttpError(404, "That person isn't in this workspace");
-    let showEmail = isAdmin(ws.role) || target.id === me.sub;
-    if (!showEmail) {
-      const dmKey = `${ws.id}:${[me.sub, target.id].sort().join(":")}`;
-      showEmail = !!(await env.DB.prepare(`SELECT 1 FROM channels WHERE dm_key = ?`).bind(dmKey).first());
-    }
-    const { email, ...rest } = target;
-    return json({ profile: showEmail ? { ...rest, email } : rest });
+    return json({ profile: target });
   }
 
   if ((m = path.match(/^\/api\/workspaces\/([^/]+)\/members\/([^/]+)$/)) && (method === "POST" || method === "DELETE")) {
@@ -555,11 +664,18 @@ async function route(req: Request, env: Env): Promise<Response> {
         throw new HttpError(403, "Only owners can add or remove admins and owners");
       }
       if (target.role === "owner" && role !== "owner" && (await owners()) <= 1) {
-        throw new HttpError(400, "A workspace needs at least one owner. Make someone else an owner first.");
+        throw new HttpError(400, LAST_OWNER);
       }
-      await env.DB.prepare(`UPDATE workspace_members SET role = ? WHERE workspace_id = ? AND user_id = ?`)
+      // The owner count is checked again inside the UPDATE: two owners demoting each other at the
+      // same moment would otherwise both pass the check above and leave the workspace with none.
+      const r = await env.DB.prepare(
+        `UPDATE workspace_members SET role = ?1 WHERE workspace_id = ?2 AND user_id = ?3
+           AND (role != 'owner' OR ?1 = 'owner'
+                OR (SELECT COUNT(*) FROM workspace_members WHERE workspace_id = ?2 AND role = 'owner') > 1)`,
+      )
         .bind(role, ws.id, targetId)
         .run();
+      if (!r.meta.changes) throw new HttpError(400, LAST_OWNER);
       return json({ ok: true, role });
     }
 
@@ -570,7 +686,7 @@ async function route(req: Request, env: Env): Promise<Response> {
       if (target.role !== "member" && ws.role !== "owner") throw new HttpError(403, "Only owners can remove admins and owners");
     }
     if (target.role === "owner" && (await owners()) <= 1) {
-      throw new HttpError(400, "A workspace needs at least one owner. Make someone else an owner first.");
+      throw new HttpError(400, LAST_OWNER);
     }
     const { results: chans } = await env.DB.prepare(
       `SELECT m.channel_id AS id FROM memberships m JOIN channels c ON c.id = m.channel_id
@@ -578,12 +694,19 @@ async function route(req: Request, env: Env): Promise<Response> {
     )
       .bind(targetId, ws.id)
       .all<{ id: string }>();
-    await env.DB.batch([
-      env.DB.prepare(`DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?`).bind(ws.id, targetId),
+    // As above, the last-owner rule is enforced inside the DELETE itself; channel memberships go only
+    // if the person really left.
+    const [removed] = await env.DB.batch([
       env.DB.prepare(
-        `DELETE FROM memberships WHERE user_id = ? AND channel_id IN (SELECT id FROM channels WHERE workspace_id = ?)`,
+        `DELETE FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2
+           AND (role != 'owner' OR (SELECT COUNT(*) FROM workspace_members WHERE workspace_id = ?1 AND role = 'owner') > 1)`,
+      ).bind(ws.id, targetId),
+      env.DB.prepare(
+        `DELETE FROM memberships WHERE user_id = ?1 AND channel_id IN (SELECT id FROM channels WHERE workspace_id = ?2)
+           AND NOT EXISTS (SELECT 1 FROM workspace_members WHERE workspace_id = ?2 AND user_id = ?1)`,
       ).bind(targetId, ws.id),
     ]);
+    if (!removed.meta.changes) throw new HttpError(400, LAST_OWNER);
     await kickFromChannels(env, targetId, chans.map((c) => c.id));
     // Someone who is no longer in any workspace has nothing left to sign in to.
     const left = await env.DB.prepare(`SELECT 1 FROM workspace_members WHERE user_id = ? LIMIT 1`).bind(targetId).first();
@@ -776,7 +899,9 @@ async function route(req: Request, env: Env): Promise<Response> {
   if ((m = path.match(/^\/api\/channels\/([^/]+)\/messages$/))) {
     const ch = await requireMember(env, m[1], me.sub);
     if (method === "GET") return toChannel(env, ch, me, `/history${url.search}`);
-    if (method === "POST") return toChannel(env, ch, me, "/post", { method: "POST", body: await req.text() });
+    if (method === "POST") {
+      return toChannel(env, ch, me, "/post", { method: "POST", body: await readCapped(req, 32 * 1024) });
+    }
   }
 
   if ((m = path.match(/^\/api\/channels\/([^/]+)\/messages\/([^/]+)\/ack$/)) && method === "POST") {
@@ -865,6 +990,8 @@ async function route(req: Request, env: Env): Promise<Response> {
     }
     if (method === "POST") {
       const ch = await requireChannelAdmin(env, m[1], me.sub);
+      await limit(env, `monitor-create:${me.sub}`, 30, 3600_000, "You can add 30 monitors an hour");
+      await underWorkspaceCap(env, "monitors", ch.workspace_id, MAX_MONITORS_PER_WORKSPACE, "uptime monitors");
       const input = await body<{ name: string; url: string; keyword?: string }>(req);
       let target: URL;
       try {
@@ -872,7 +999,8 @@ async function route(req: Request, env: Env): Promise<Response> {
       } catch {
         throw new HttpError(400, "Enter a full URL, e.g. https://example.com/health");
       }
-      if (target.protocol !== "https:" && target.protocol !== "http:") throw new HttpError(400, "Only http(s) URLs");
+      const problem = monitorUrlProblem(target, url.hostname);
+      if (problem) throw new HttpError(400, problem);
       const id = crypto.randomUUID();
       const name = (input.name ?? "").trim().slice(0, 60) || target.host;
       const keyword = (input.keyword ?? "").trim().slice(0, 200) || null;
@@ -901,6 +1029,8 @@ async function route(req: Request, env: Env): Promise<Response> {
     }
     if (method === "POST") {
       const ch = await requireChannelAdmin(env, m[1], me.sub);
+      await limit(env, `heartbeat-create:${me.sub}`, 30, 3600_000, "You can add 30 heartbeats an hour");
+      await underWorkspaceCap(env, "heartbeats", ch.workspace_id, MAX_HEARTBEATS_PER_WORKSPACE, "heartbeats");
       const input = await body<{ name: string; periodSec: number; graceSec: number }>(req);
       const name = (input.name ?? "").trim().slice(0, 60);
       if (!name) throw new HttpError(400, "Give the heartbeat a name, e.g. 'Nightly backup'");
@@ -960,25 +1090,47 @@ async function route(req: Request, env: Env): Promise<Response> {
     return json({ attachment }, 201);
   }
 
-  // A five-minute link to one file, for opening it in a browser or an image tag (no session in the URL).
+  // A two-minute link to one file, tied to this session, for opening it in a browser or an image tag (no session in the URL).
   if (path === "/api/files/link" && method === "POST") {
     const { key } = await body<{ key: string }>(req);
     if (typeof key !== "string" || !key.includes("/")) throw new HttpError(400, "Missing file key");
     await requireMember(env, key.split("/")[0], me.sub);
-    const sig = await signValue({ t: "file", key, exp: Date.now() + FILE_LINK_TTL_MS }, env.JWT_SECRET);
+    // Tied to this session: the link stops working when the session is signed out.
+    const sig = await signValue({ t: "file", key, sid: me.sid, exp: Date.now() + FILE_LINK_TTL_MS }, env.JWT_SECRET);
     return json({ url: `${url.origin}/api/files/${fileKeyPath(key)}?sig=${encodeURIComponent(sig)}` });
   }
 
   // ---------- Push notifications ----------
   if (path === "/api/push/register" && method === "POST") {
     const { token, platform } = await body<{ token: string; platform?: string }>(req);
-    if (!/^Expo(nent)?PushToken\[.+\]$/.test(token ?? "")) throw new HttpError(400, "Invalid Expo push token");
-    await env.DB.prepare(
-      `INSERT INTO push_tokens (token, user_id, platform, updated_at) VALUES (?, ?, ?, ?)
-       ON CONFLICT(token) DO UPDATE SET user_id = excluded.user_id, updated_at = excluded.updated_at`,
+    if (typeof token !== "string" || token.length > 200 || !/^Expo(nent)?PushToken\[[^\]]+\]$/.test(token)) {
+      throw new HttpError(400, "Invalid Expo push token");
+    }
+    await limit(env, `push-register:${me.sub}`, 30, 3600_000, "Too many push registrations. Try again later.");
+    const now = Date.now();
+    // A device that's still signed in to another account keeps its pushes: someone who learns a
+    // device's token can't redirect its alerts to themselves.
+    const existing = await env.DB.prepare(
+      `SELECT p.user_id, (s.id IS NOT NULL AND s.revoked_at IS NULL AND s.expires_at > ?) AS live
+       FROM push_tokens p LEFT JOIN sessions s ON s.id = p.session_id WHERE p.token = ?`,
     )
-      .bind(token, me.sub, platform ?? null, Date.now())
-      .run();
+      .bind(now, token)
+      .first<{ user_id: string; live: number }>();
+    if (existing && existing.user_id !== me.sub && existing.live) {
+      throw new HttpError(409, "This device is registered to another account that is still signed in");
+    }
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO push_tokens (token, user_id, platform, updated_at, session_id) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(token) DO UPDATE SET user_id = excluded.user_id, platform = excluded.platform,
+           updated_at = excluded.updated_at, session_id = excluded.session_id`,
+      ).bind(token, me.sub, typeof platform === "string" ? platform.slice(0, 20) : null, now, me.sid),
+      // Keep each person's 10 most recent devices.
+      env.DB.prepare(
+        `DELETE FROM push_tokens WHERE user_id = ?1 AND token NOT IN
+           (SELECT token FROM push_tokens WHERE user_id = ?1 ORDER BY updated_at DESC LIMIT ${MAX_PUSH_TOKENS_PER_USER})`,
+      ).bind(me.sub),
+    ]);
     return json({ ok: true });
   }
 
