@@ -139,7 +139,7 @@ Treat a webhook URL like a password: anyone who has it can post to the channel. 
 
 - A sign-in creates a **session**: a random token whose hash is stored in D1. It ends after **14 days without use**, or 90 days after sign-in, whichever comes first. Signing out revokes it on the server.
 - **Signed-in devices** (web sidebar) lists your sessions. Sign out one device (a lost phone), or everywhere except the current one. Signing a session out also closes its open connections and stops its push notifications.
-- **Change password** (web sidebar) signs out every other session.
+- **Change password** (web sidebar, or the account button in the Android app) signs out every other session.
 - The token is only accepted in the `Authorization` header, never in a URL, so it can't end up in logs. WebSockets (which browsers can't add headers to) use a **one-minute ticket** from `POST /api/channels/:id/ws-ticket`, tied to that channel and session. Files are fetched with the header, or opened through a **two-minute signed link** for that one file, which stops working if the session that made it is signed out or leaves the channel (`POST /api/files/link`).
 - Uploaded files are served from the app's own domain, so they're treated as untrusted: only PNG, JPEG, GIF, WebP and plain text open in the browser, and everything else (HTML, SVG, PDF, …) downloads. Every file is also sent with a sandboxing Content-Security-Policy, so a script inside one can't run.
 - The web app is sent with a strict Content-Security-Policy (`worker/public/_headers`): only its own scripts run, and it can't be embedded in another site's frame.
@@ -248,7 +248,7 @@ Push notifications don't work in Expo Go on Android. Tapping a notification open
 - **Search.** Use D1 FTS5, or index messages from the Durable Objects.
 - **Per-channel roles.** Roles are per workspace; a channel can't yet have its own admins.
 - **Deleting an account.** Removing someone from a workspace ends their access, but their messages stay in the channels. There's no self-service account deletion or data export yet.
-- **Password reset and email verification.** Both need an email provider. You can change your password while signed in, but someone who forgets it has to be removed and re-invited by an owner or admin.
+- **Password reset and email verification.** Both need an email provider. You can change your password while signed in (web and Android), but someone who forgets it has to be removed and re-invited by an owner or admin.
 
 ## Contributing
 

@@ -30,6 +30,7 @@ export default function Channels() {
   const [people, setPeople] = useState<User[]>([]);
   const [loading, setLoading] = useState(false);
   const [picker, setPicker] = useState(false);
+  const [changingPassword, setChangingPassword] = useState(false);
 
   useEffect(() => {
     if (ready && !token) router.replace("/login");
@@ -55,7 +56,13 @@ export default function Channels() {
         <Pressable
           accessibilityLabel="Account"
           hitSlop={8}
-          onPress={() => Alert.alert(user?.name ?? "Account", user?.email, [{ text: "Cancel" }, { text: "Sign out", style: "destructive", onPress: signOut }])}
+          onPress={() =>
+            Alert.alert(user?.name ?? "Account", user?.email, [
+              { text: "Cancel", style: "cancel" },
+              { text: "Change password", onPress: () => setChangingPassword(true) },
+              { text: "Sign out", style: "destructive", onPress: signOut },
+            ])
+          }
           style={[styles.me, { backgroundColor: colorFor(user?.name ?? "") }]}
         >
           <Text style={{ color: "#fff", fontWeight: "700", fontSize: 13 }}>{initials(user?.name ?? "")}</Text>
@@ -161,6 +168,7 @@ export default function Channels() {
           Alert.alert("Joined", `You're now in ${ws.name}.`);
         }}
       />
+      <ChangePassword visible={changingPassword} token={token} onClose={() => setChangingPassword(false)} />
     </>
   );
 }
@@ -201,6 +209,81 @@ function ChannelRow({ item, t, onPress }: { item: Row; t: Theme; onPress: () => 
       </View>
       <Text style={{ color: t.faint, fontSize: 20 }}>{browse || person ? "+" : "›"}</Text>
     </Pressable>
+  );
+}
+
+/** Change your password. The server signs out every other session, so whoever knew the old one is out. */
+function ChangePassword({ visible, token, onClose }: { visible: boolean; token: string | null; onClose: () => void }) {
+  const t = useTheme();
+  const [current, setCurrent] = useState("");
+  const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const close = () => {
+    setCurrent("");
+    setPassword("");
+    setConfirm("");
+    setError("");
+    onClose();
+  };
+
+  const submit = async () => {
+    if (!token || busy) return;
+    if (password.length < 8) return setError("The new password must be at least 8 characters.");
+    if (password !== confirm) return setError("The new passwords don't match.");
+    setBusy(true);
+    setError("");
+    try {
+      const { revoked } = await api<{ revoked: number }>("/api/auth/password", token, { json: { current, password } });
+      close();
+      Alert.alert(
+        "Password changed",
+        revoked ? `Signed out ${revoked} other session${revoked === 1 ? "" : "s"}.` : "You're still signed in on this device.",
+      );
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const field = (label: string, value: string, set: (v: string) => void, autoComplete: "current-password" | "new-password") => (
+    <>
+      <Text style={{ color: t.muted, marginTop: 12, marginBottom: 6 }}>{label}</Text>
+      <TextInput
+        style={[styles.input, { borderColor: t.border, color: t.text, backgroundColor: t.bgSoft }]}
+        secureTextEntry
+        autoCapitalize="none"
+        autoCorrect={false}
+        autoComplete={autoComplete}
+        value={value}
+        onChangeText={set}
+        onSubmitEditing={submit}
+      />
+    </>
+  );
+
+  return (
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={close}>
+      <Pressable style={styles.backdrop} onPress={close}>
+        <Pressable style={[styles.sheet, { backgroundColor: t.bg }]} onPress={() => {}}>
+          <Text style={[styles.sheetTitle, { color: t.text }]}>Change password</Text>
+          <Text style={{ color: t.muted }}>Your other devices will be signed out.</Text>
+          {field("Current password", current, setCurrent, "current-password")}
+          {field("New password (at least 8 characters)", password, setPassword, "new-password")}
+          {field("New password again", confirm, setConfirm, "new-password")}
+          {!!error && <Text style={{ color: t.error, marginTop: 8 }}>{error}</Text>}
+          <Pressable style={[styles.button, { backgroundColor: t.accent, opacity: busy ? 0.6 : 1, marginTop: 16 }]} onPress={submit} disabled={busy}>
+            {busy ? <ActivityIndicator color="#fff" /> : <Text style={{ color: "#fff", fontWeight: "700" }}>Change password</Text>}
+          </Pressable>
+          <Pressable style={{ alignItems: "center", padding: 12 }} onPress={close}>
+            <Text style={{ color: t.muted, fontWeight: "600" }}>Cancel</Text>
+          </Pressable>
+        </Pressable>
+      </Pressable>
+    </Modal>
   );
 }
 
