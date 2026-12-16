@@ -271,23 +271,37 @@ Open http://localhost:8787 and create the first account (it becomes the owner). 
 
 ## Deploy to Cloudflare
 
-You need a Cloudflare account and Node.js 22. Check Cloudflare's current plan limits for
-Workers, Durable Objects and Queues; a small team fits comfortably in the lowest tiers.
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/atakkant/teamchat/tree/main/worker)
+
+**One click:** the button copies the `worker/` folder into a new repository in your GitHub or
+GitLab account, creates the D1 database, R2 bucket and queue in your Cloudflare account, asks
+for the secrets (`JWT_SECRET` is required, `SETUP_TOKEN` is recommended, the AI keys are
+optional), runs the database migrations and deploys. Later pushes to that repository redeploy,
+and every deploy applies new migrations first (`npm run deploy` does both). Then open the
+Worker's URL and create the owner account (below); a **Get started** checklist walks you
+through watching your app, choosing how you're woken up, connecting AI and sending a test
+alert.
+
+**With Wrangler:** you need a Cloudflare account and Node.js 22.
 
 ```bash
-git clone <this repository> teamchat && cd teamchat/worker
+git clone https://github.com/atakkant/teamchat && cd teamchat/worker
 npm ci
 npx wrangler login
-npx wrangler d1 create teamchat                 # no need to copy the id: Wrangler finds it by name
-npx wrangler r2 bucket create teamchat-files
-npx wrangler queues create teamchat-notify
-npm run db:migrate:remote
 npx wrangler secret put JWT_SECRET              # a long random string, e.g. from `openssl rand -base64 48`
 npx wrangler secret put SETUP_TOKEN             # recommended: e.g. from `openssl rand -hex 24`, see below
-npx wrangler secret put ANTHROPIC_API_KEY       # for @claude (optional)
+npx wrangler secret put ANTHROPIC_API_KEY       # for @claude and AI triage (optional)
 npx wrangler secret put GEMINI_API_KEY          # for @gemini (optional)
-npm run deploy
+npm run deploy                                  # applies migrations, then deploys
 ```
+
+Wrangler creates the D1 database, R2 bucket and queue on the first deploy if they don't exist
+(older Wrangler versions: create them first with `npx wrangler d1 create teamchat`,
+`npx wrangler r2 bucket create teamchat-files` and `npx wrangler queues create teamchat-notify`).
+If the first `wrangler secret put` asks to create the Worker, say yes.
+
+Check Cloudflare's current plan limits for Workers, D1, Durable Objects and Queues; a solo
+developer or small team fits in the free and lowest paid tiers.
 
 Then create the first account straight away: it becomes the owner of the server.
 
@@ -313,7 +327,7 @@ Settings for self-hosters, under `vars` in `wrangler.jsonc`:
   server. You can still invite people to the existing ones.
 
 - To use your own domain, add a [custom domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) to the Worker.
-- **Updating:** pull the latest code, then run `npm run db:migrate:remote` and `npm run deploy`.
+- **Updating:** pull the latest code (with the button: sync your copy from this repository) and run `npm run deploy`, which applies new migrations first.
 
 ## Mobile app
 

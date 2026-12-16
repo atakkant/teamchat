@@ -5,13 +5,38 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
-    "db:migrate:local": "wrangler d1 migrations apply teamchat --local",
-    "db:migrate:remote": "wrangler d1 migrations apply teamchat --remote",
+    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply DB --local",
+    "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
     "typecheck": "tsc --noEmit",
     "test": "npm run test:unit && npm run test:integration",
     "test:unit": "node --import tsx --test test/unit/*.test.ts",
     "test:integration": "node --test --test-concurrency=1 test/*.test.mjs"
+  },
+  "cloudflare": {
+    "bindings": {
+      "JWT_SECRET": {
+        "description": "**Required.** Signs sign-ins and seals stored secrets. Generate a long random string, for example with `openssl rand -base64 48`, and keep it: changing it signs everyone out and makes saved ntfy/Telegram routes unreadable."
+      },
+      "SETUP_TOKEN": {
+        "description": "**Recommended.** A one-time code for creating the first (owner) account: open `https://<your-worker>/#invite=<SETUP_TOKEN>` after deploying. At least 20 letters, digits, `-` or `_` (for example `openssl rand -hex 24`). Without it, whoever signs up first becomes the owner."
+      },
+      "ANTHROPIC_API_KEY": {
+        "description": "Optional, leave empty to skip. Your [Anthropic API key](https://console.anthropic.com/) for `@claude` and AI incident triage. AI use is billed to this key; the default model is Claude Haiku, the cheapest."
+      },
+      "GEMINI_API_KEY": {
+        "description": "Optional, leave empty to skip. A [Gemini API key](https://aistudio.google.com/apikey) for `@gemini` (and triage if there's no Anthropic key)."
+      },
+      "DB": {
+        "description": "D1 database for accounts, channels, alerts and incidents. Migrations run on every deploy."
+      },
+      "FILES": {
+        "description": "R2 bucket for uploaded files."
+      },
+      "NOTIFY_QUEUE": {
+        "description": "Queue for push notifications, alert routes and AI triage jobs."
+      }
+    }
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.12.0"

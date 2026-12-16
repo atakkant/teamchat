@@ -1,3 +1,12 @@
-# Copy to .dev.vars for local development. Never commit .dev.vars.
+# Secrets. For local development copy this file to .dev.vars (never commit .dev.vars).
+# The Deploy to Cloudflare button asks for these on its setup page; with Wrangler, use
+# `npx wrangler secret put NAME`.
+
+# Required: signs sign-ins and seals stored secrets. e.g. `openssl rand -base64 48`
 JWT_SECRET=change-me-to-a-long-random-string
-ANTHROPIC_API_KEY=sk-ant-...
+# Recommended: one-time code for creating the owner account, e.g. `openssl rand -hex 24`
+SETUP_TOKEN=
+# Optional: @claude and AI incident triage (billed to this key)
+ANTHROPIC_API_KEY=
+# Optional: @gemini
+GEMINI_API_KEY=
