@@ -148,6 +148,7 @@ interface MonitorRow {
   status: "unknown" | "up" | "down";
   fail_count: number;
   last_change: number | null;
+  server_host: string | null;
 }
 
 export interface CheckResult {
@@ -204,14 +205,15 @@ async function readCapped(res: Response): Promise<string> {
   return text;
 }
 
-export async function checkUrl(url: string, keyword: string | null): Promise<CheckResult> {
+/** ownHost is this server's hostname: refused for the URL and for every redirect hop. */
+export async function checkUrl(url: string, keyword: string | null, ownHost?: string | null): Promise<CheckResult> {
   const started = Date.now();
   try {
     // Follow redirects by hand, so every hop gets the same address check as the URL itself.
     let target = new URL(url);
     let res: Response | null = null;
     for (let hop = 0; ; hop++) {
-      const problem = monitorUrlProblem(target);
+      const problem = monitorUrlProblem(target, ownHost ?? undefined);
       if (problem) return { ok: false, error: hop ? `Redirected to a blocked address: ${problem}` : problem, latency: Date.now() - started };
       res = await fetch(target.toString(), {
         redirect: "manual",
@@ -256,8 +258,11 @@ export function formatDuration(ms: number): string {
 
 /** Runs every minute from the cron trigger. Alerts only on state changes, so a long outage sends one alert. */
 export async function runMonitors(env: Env, check = checkUrl): Promise<void> {
+  // Monitors added before server_host existed borrow any known one: every monitor is on the same server.
   const { results } = await env.DB.prepare(
-    `SELECT id, channel_id, name, url, keyword, status, fail_count, last_change FROM (
+    `SELECT id, channel_id, name, url, keyword, status, fail_count, last_change,
+            COALESCE(server_host, (SELECT server_host FROM monitors WHERE server_host IS NOT NULL LIMIT 1)) AS server_host
+     FROM (
        SELECT m.*, ROW_NUMBER() OVER (
          PARTITION BY c.workspace_id ORDER BY m.last_checked IS NOT NULL, m.last_checked
        ) AS turn
@@ -270,7 +275,7 @@ export async function runMonitors(env: Env, check = checkUrl): Promise<void> {
 
   await Promise.all(
     results.map(async (m) => {
-      const r = await check(m.url, m.keyword);
+      const r = await check(m.url, m.keyword, m.server_host);
       const now = Date.now();
       let status = m.status;
       let failCount = r.ok ? 0 : m.fail_count + 1;

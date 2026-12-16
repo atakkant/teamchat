@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { monitorUrlProblem } from "../../src/alerts";
+import { checkUrl, monitorUrlProblem } from "../../src/alerts";
 
 const problem = (url: string) => monitorUrlProblem(new URL(url), "teamchat.example.com");
 
@@ -34,4 +34,20 @@ test("public addresses are allowed", () => {
   for (const url of ["https://example.com/health", "http://8.8.8.8/", "http://172.32.0.1/", "http://[2606:4700::1111]/"]) {
     assert.equal(problem(url), null, url);
   }
+});
+
+test("a redirect to the TeamChat server itself is refused on every check", async (t) => {
+  const fetched: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string) => {
+    fetched.push(input);
+    return new Response(null, { status: 302, headers: { Location: "https://TeamChat.example.com/api/auth/config" } });
+  });
+  const r = await checkUrl("https://example.com/health", null, "teamchat.example.com");
+  assert.equal(r.ok, false);
+  assert.match(r.error!, /Redirected to a blocked address: .*itself/);
+  assert.deepEqual(fetched, ["https://example.com/health"], "the server itself is never fetched");
+
+  const direct = await checkUrl("https://teamchat.example.com/", null, "teamchat.example.com");
+  assert.match(direct.error!, /itself/);
+  assert.equal(fetched.length, 1);
 });

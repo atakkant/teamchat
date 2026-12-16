@@ -99,6 +99,11 @@ describe("one workspace can't crowd out everyone else's monitoring", () => {
     const over = await w.api(`/api/channels/${general}/monitors`, { token: mia.token, json: { url: "https://example.com" }, raw: true });
     assert.equal(over.status, 403);
     assert.match(over.data.error, /up to 25/);
+
+    // Monitors stored before server_host existed get it filled in, so cron checks can refuse this server.
+    await w.api(`/api/channels/${general}/monitors`, { token: mia.token });
+    const hosts = w.sql(`SELECT DISTINCT server_host FROM monitors WHERE id LIKE 'cap%'`);
+    assert.deepEqual(hosts, [{ server_host: new URL(w.base).hostname }]);
   });
 
   test("each cron run takes turns between workspaces", async () => {

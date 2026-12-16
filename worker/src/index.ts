@@ -979,6 +979,7 @@ async function route(req: Request, env: Env): Promise<Response> {
   if ((m = path.match(/^\/api\/channels\/([^/]+)\/monitors$/))) {
     if (method === "GET") {
       const ch = await requireMember(env, m[1], me.sub);
+      await rememberServerHost(env, url.hostname);
       const { results } = await env.DB.prepare(
         `SELECT id, name, url, keyword, status, last_checked AS lastChecked, last_change AS lastChange,
                 last_error AS lastError, last_latency AS lastLatency
@@ -1005,12 +1006,13 @@ async function route(req: Request, env: Env): Promise<Response> {
       const name = (input.name ?? "").trim().slice(0, 60) || target.host;
       const keyword = (input.keyword ?? "").trim().slice(0, 200) || null;
       await env.DB.prepare(
-        `INSERT INTO monitors (id, channel_id, name, url, keyword, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO monitors (id, channel_id, name, url, keyword, created_by, created_at, server_host) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-        .bind(id, ch.id, name, target.toString(), keyword, me.sub, Date.now())
+        .bind(id, ch.id, name, target.toString(), keyword, me.sub, Date.now(), url.hostname)
         .run();
+      await rememberServerHost(env, url.hostname);
       // Check once right away so the person sees whether the URL works.
-      const first = await checkUrl(target.toString(), keyword);
+      const first = await checkUrl(target.toString(), keyword, url.hostname);
       return json({ monitor: { id, name, url: target.toString(), keyword }, firstCheck: first }, 201);
     }
   }
@@ -1141,6 +1143,11 @@ async function route(req: Request, env: Env): Promise<Response> {
   }
 
   throw new HttpError(404, "Not found");
+}
+
+/** Fills in server_host for monitors added before it was stored (a no-op once they all have it). */
+async function rememberServerHost(env: Env, host: string): Promise<void> {
+  await env.DB.prepare(`UPDATE monitors SET server_host = ? WHERE server_host IS NULL`).bind(host).run();
 }
 
 export default {
