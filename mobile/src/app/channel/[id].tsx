@@ -19,7 +19,17 @@ import {
 } from "react-native";
 import { useHeaderHeight } from "expo-router/react-navigation";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { acknowledgeAlert, api, fileLink, fileSource, type AckInfo, type Attachment, type Channel, type Severity } from "../../lib/api";
+import {
+  acknowledgeAlert,
+  api,
+  fileLink,
+  fileSource,
+  type AckInfo,
+  type Attachment,
+  type Channel,
+  type IncidentSummary,
+  type Severity,
+} from "../../lib/api";
 import { useSession } from "../../lib/session";
 import { Markdown, MentionNames } from "../../lib/markdown";
 import { colorFor, initials, useTheme, type Theme } from "../../lib/theme";
@@ -60,7 +70,7 @@ export default function ChatScreen() {
   const channelId = /^[\w-]{1,64}$/.test(params.id ?? "") ? params.id : "invalid";
   // The name passed by the channel list shows at once; the server's name replaces it once loaded.
   const [title, setTitle] = useState(params.name ? (params.kind === "dm" ? params.name : `# ${params.name}`) : "");
-  const { messages, online, typing, connected, send, sendTyping, markAcked } = useChannel(channelId, token);
+  const { messages, online, typing, connected, send, sendTyping, markAcked, incidents } = useChannel(channelId, token);
   const [text, setText] = useState("");
   const [pending, setPending] = useState<Attachment | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -183,7 +193,15 @@ export default function ChatScreen() {
               return (
                 <View>
                   {newDay && <DayDivider at={item.createdAt} t={t} />}
-                  <MessageRow m={item} t={t} token={token!} onAcked={markAcked} onProfile={showProfile} cont={cont} />
+                  <MessageRow
+                    m={item}
+                    t={t}
+                    token={token!}
+                    onAcked={markAcked}
+                    onProfile={showProfile}
+                    cont={cont}
+                    incident={item.alert?.incidentId ? incidents[item.alert.incidentId] : undefined}
+                  />
                 </View>
               );
             }}
@@ -269,7 +287,21 @@ function DayDivider({ at, t }: { at: number; t: Theme }) {
 
 type OnAcked = (id: string, ack: AckInfo) => void;
 
-const AlertRow = memo(function AlertRow({ m, t, token, onAcked }: { m: UiMessage; t: Theme; token: string; onAcked: OnAcked }) {
+const INCIDENT_STATUS: Record<string, string> = { open: "Open", acknowledged: "Acknowledged", resolved: "Resolved" };
+
+const AlertRow = memo(function AlertRow({
+  m,
+  t,
+  token,
+  onAcked,
+  incident,
+}: {
+  m: UiMessage;
+  t: Theme;
+  token: string;
+  onAcked: OnAcked;
+  incident?: IncidentSummary;
+}) {
   const severity = SEVERITY_KEYS[m.alert!.severity] ? m.alert!.severity : "info";
   const sev = { color: t[SEVERITY_KEYS[severity]] as string, label: SEVERITY_LABEL[severity] };
   const [busy, setBusy] = useState(false);
@@ -308,7 +340,7 @@ const AlertRow = memo(function AlertRow({ m, t, token, onAcked }: { m: UiMessage
         {ackable &&
           (m.ack ? (
             <Text style={{ color: t.ok, fontWeight: "600", fontSize: 13, marginTop: 4 }}>
-              ✓ {m.ack.by === "resolved automatically" ? "Resolved automatically" : `Acknowledged by ${m.ack.by}`} ·{" "}
+              ✓ {m.ack.by.startsWith("resolved ") ? `R${m.ack.by.slice(1)}` : `Acknowledged by ${m.ack.by}`} ·{" "}
               {new Date(m.ack.at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}
             </Text>
           ) : (
@@ -320,10 +352,46 @@ const AlertRow = memo(function AlertRow({ m, t, token, onAcked }: { m: UiMessage
               <Text style={{ color: sev.color, fontWeight: "700" }}>{busy ? "Acknowledging…" : "Acknowledge"}</Text>
             </Pressable>
           ))}
+        {ackable && incident && <IncidentBar incident={incident} t={t} token={token} />}
       </View>
     </View>
   );
 });
+
+/** Incident status under an alert card, with Resolve. */
+function IncidentBar({ incident, t, token }: { incident: IncidentSummary; t: Theme; token: string }) {
+  const [busy, setBusy] = useState(false);
+  const color = incident.status === "resolved" ? t.ok : incident.status === "acknowledged" ? t.warning : t.critical;
+  const resolve = () =>
+    Alert.alert("Resolve this incident?", "This stops its reminders and tells the channel.", [
+      { text: "Cancel", style: "cancel" },
+      {
+        text: "Resolve",
+        onPress: async () => {
+          setBusy(true);
+          try {
+            await api(`/api/incidents/${encodeURIComponent(incident.id)}/resolve`, token, { method: "POST", json: {} });
+          } catch (err) {
+            Alert.alert("Couldn't resolve", err instanceof Error ? err.message : String(err));
+          } finally {
+            setBusy(false);
+          }
+        },
+      },
+    ]);
+  return (
+    <View style={[styles.incidentBar, { borderColor: t.border }]}>
+      <Text style={{ color, fontWeight: "700", fontSize: 13 }}>{INCIDENT_STATUS[incident.status] ?? incident.status}</Text>
+      {incident.alertCount > 1 && <Text style={{ color: t.muted, fontSize: 13 }}>{incident.alertCount} alerts</Text>}
+      <View style={{ flex: 1 }} />
+      {incident.status !== "resolved" && (
+        <Pressable onPress={resolve} disabled={busy} hitSlop={8} style={({ pressed }) => ({ opacity: pressed || busy ? 0.5 : 1 })}>
+          <Text style={{ color: t.accent, fontWeight: "600", fontSize: 13 }}>{busy ? "Resolving…" : "Resolve"}</Text>
+        </Pressable>
+      )}
+    </View>
+  );
+}
 
 // Avatar colour per AI teammate: Claude (@ai/@claude), Gemini (@gemini), Workers AI (@llama).
 const AI_COLORS: Record<string, string> = { ai: "#6b4fbb", "ai:gemini": "#1a73e8", "ai:llama": "#f38020" };
@@ -382,6 +450,7 @@ const MessageRow = memo(function MessageRow({
   onAcked,
   onProfile,
   cont,
+  incident,
 }: {
   m: UiMessage;
   t: Theme;
@@ -389,8 +458,9 @@ const MessageRow = memo(function MessageRow({
   onAcked: OnAcked;
   onProfile: (userId: string) => void;
   cont: boolean;
+  incident?: IncidentSummary;
 }) {
-  if (m.alert) return <AlertRow m={m} t={t} token={token} onAcked={onAcked} />;
+  if (m.alert) return <AlertRow m={m} t={t} token={token} onAcked={onAcked} incident={incident} />;
   const isAI = m.userId === "ai" || m.userId.startsWith("ai:");
   if (m.userId === "system") {
     // A private notice from the server (e.g. "AI limit reached"); only you see it and it isn't saved.
@@ -489,6 +559,7 @@ const styles = StyleSheet.create({
   alert: { flexDirection: "row", marginHorizontal: 12, marginVertical: 6, borderRadius: 12, borderWidth: 1, overflow: "hidden" },
   alertStripe: { width: 4 },
   ackBtn: { alignSelf: "flex-start", marginTop: 6, paddingHorizontal: 14, paddingVertical: 6, borderRadius: 8, borderWidth: 1.5 },
+  incidentBar: { flexDirection: "row", alignItems: "center", gap: 10, marginTop: 8, paddingTop: 8, borderTopWidth: StyleSheet.hairlineWidth },
   badge: { paddingHorizontal: 7, paddingVertical: 2, borderRadius: 5 },
   badgeText: { fontSize: 10, fontWeight: "800", letterSpacing: 0.5 },
   tag: { paddingHorizontal: 5, borderRadius: 4, borderWidth: 1 },

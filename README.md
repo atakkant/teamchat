@@ -56,9 +56,21 @@ Mention several at once (`@gemini @claude which is right?`) and each one answers
 
 Any channel can be an **alert channel**: open it in the web app, click **⚙**, and turn on **Alert channel**. Every message in it is then pushed to every member's phone. Critical and warning alerts use a separate high-priority notification channel on Android, and are time-sensitive on iOS, so they get through Focus modes.
 
+**Incidents:** a critical or warning alert opens an **incident**, shown as a card on the alert message (status, how many alerts, **Details**, **Post update**, **Resolve**). While it's open, the same alert firing again (same channel, source and `key`) **folds into it**: the count goes up and it's added to the timeline, but nothing new is posted or pushed, so an error storm is one incident and one push. A warning that turns critical posts again. A **RESOLVED** alert with the same `key` (or from the same source, if it sent no key) resolves it; so does **Resolve** on the card, or an agent with an API token. Acknowledging the alert message acknowledges the incident and stops all its reminders.
+
+Each incident keeps a **timeline**: alerts, repeats, acknowledgements, updates from people and agents, and the resolution, with the evidence: the sender's raw payload, and for monitors the HTTP status, final URL, timing, keyword result and the start of the response. Things that look like secrets (passwords, tokens, API keys, cookies, `Authorization` headers, credentials in URLs, private keys) are **redacted before they're stored**, so they never reach the timeline, an agent or an AI model. The chat message itself shows the alert as it was sent.
+
+| Endpoint | Who |
+|---|---|
+| `GET /api/channels/:id/incidents?status=open\|resolved\|all` | channel members |
+| `GET /api/incidents/:id` (with timeline) | channel members |
+| `POST /api/incidents/:id/acknowledge`, `…/updates {text}`, `…/resolve {note}` | channel members |
+| `GET /api/v1/incidents`, `GET /api/v1/incidents/:id` | API token with `incidents:read` |
+| `POST /api/v1/incidents/:id/acknowledge`, `…/updates {text}`, `…/resolve {note}` | API token with `incidents:write` (updates: 30 an hour per token) |
+
 **Uptime monitors** (⚙ → Uptime monitors): the Worker checks each URL every minute from Cloudflare's network. A check fails on HTTP 4xx/5xx, a timeout (10 s), a connection error, or a missing keyword if you set one. After **2 failed checks in a row** it posts a critical **DOWN** alert, and when the URL responds again it posts **RESOLVED** with how long it was down. A long outage sends one alert, not one a minute. Up to 40 monitors are checked per minute, taking turns between workspaces, and a workspace can have up to 25 monitors and 50 heartbeats. Monitors can't check private, local or reserved addresses (`localhost`, `10.x`, `192.168.x`, `169.254.x`, …) or the TeamChat server itself (the hostname you opened TeamChat on when adding the monitor); redirects are followed (up to 3) and every check and redirect is held to the same rules.
 
-**Heartbeats** (⚙ → Heartbeats): for jobs that run on a schedule, such as backups, cron jobs and queue workers. These fail silently, so nothing else would tell you. Each heartbeat has a secret URL and an expected schedule (for example "every 1 day, alert if 30 min late"). The job calls the URL each time it succeeds. If no call arrives in time, the channel gets a critical **missed its check-in** alert, and the next call posts **RESOLVED**. A job can also call `<url>/fail` (optionally POSTing its error output) to report a failure right away. GET, HEAD and POST all work. A crontab line that does both:
+**Heartbeats** (⚙ → Heartbeats): for jobs that run on a schedule, such as backups, cron jobs and queue workers. These fail silently, so nothing else would tell you. Each heartbeat has a secret URL and an expected schedule (for example "every 1 day, alert if 30 min late"). The job calls the URL each time it succeeds. If no call arrives in time, the channel gets a critical **missed its check-in** alert, and the next call posts **RESOLVED**. A job can also call `<url>/fail` (optionally POSTing its error output) to report a failure right away. Failures reported while the incident is still open fold into it. GET, HEAD and POST all work. A crontab line that does both:
 
 ```
 0 3 * * * if /path/to/backup.sh > /tmp/job.log 2>&1; then curl -fsS -m 10 --retry 3 '<url>'; else curl -fsS -m 10 --retry 3 --data-binary @/tmp/job.log '<url>/fail'; fi
@@ -151,6 +163,7 @@ Its actions show in channels as **Agent (token name)**. A workspace can have up 
 ```bash
 curl -H "Authorization: Bearer tca_…" https://YOUR-WORKER/api/v1/token      # what this token can see
 curl -H "Authorization: Bearer tca_…" https://YOUR-WORKER/api/v1/monitors   # monitors and heartbeats (monitors:read)
+curl -H "Authorization: Bearer tca_…" https://YOUR-WORKER/api/v1/incidents  # open incidents (incidents:read)
 ```
 
 ## Sessions and sign-in

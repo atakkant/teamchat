@@ -60,8 +60,8 @@ describe("webhook alerts and acknowledge", () => {
   test("a RESOLVED alert with the same key closes the open one; other keys stay open", async () => {
     await hook({ title: "API 5xx", severity: "critical", key: "api" });
     await hook({ title: "Redis down", severity: "critical", key: "redis" });
-    await sleep(400);
-    const [api5, redis] = alerts().slice(-2);
+    const redis = (await sock.waitFor((f) => f.type === "message" && f.message.alert?.title === "Redis down")).message;
+    const api5 = alerts().find((m) => m.alert.title === "API 5xx");
     await hook({ title: "API ok", severity: "resolved", key: "api" });
     await sock.waitFor((f) => f.type === "ack" && f.id === api5.id && f.ack.by === "resolved automatically");
     assert.equal(pending(redis.id).acked_at, null);
@@ -96,7 +96,7 @@ describe("heartbeats", () => {
   test("a missed check-in posts a critical alert; the next ping resolves it", async () => {
     w.sql(`UPDATE heartbeats SET last_ping = ${Date.now() - 25 * 3600_000} WHERE id = '${id}'`);
     await w.tick();
-    const late = beats().at(-1);
+    const late = (await sock.waitFor((f) => f.type === "message" && f.message.alert?.title === "Backup missed its check-in", 15000)).message;
     assert.equal(late.alert.severity, "critical");
     assert.equal(late.alert.title, "Backup missed its check-in");
     await fetch(url);

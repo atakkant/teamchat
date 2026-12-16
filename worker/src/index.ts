@@ -13,7 +13,24 @@ import {
   sessionById,
   type SessionUser,
 } from "./sessions";
-import { describeToken, listMonitors } from "./agent-api";
+import {
+  describeToken,
+  listMonitors,
+  tokenAcknowledge,
+  tokenIncidentDetail,
+  tokenIncidents,
+  tokenResolve,
+  tokenUpdate,
+} from "./agent-api";
+import {
+  IncidentError,
+  acknowledgeIncident,
+  getIncident,
+  incidentDetail,
+  listIncidents,
+  postIncidentUpdate,
+  resolveIncident,
+} from "./incidents";
 import { SCOPES, type Scope, TokenError, generateToken, parseScopes, requireToken } from "./tokens";
 import type { Attachment, Env, NotifyJob } from "./types";
 
@@ -455,6 +472,7 @@ async function route(req: Request, env: Env): Promise<Response> {
       { id: `hook:${hook.id}`, name: hook.name },
       { severity: parsed.severity, title: parsed.title || hook.name, source: hook.name, key: parsed.key ?? null },
       parsed.text,
+      { payload: raw, evidence: { webhook: hook.name, contentType: req.headers.get("Content-Type") ?? null } },
     );
     await env.DB.prepare(`UPDATE webhooks SET last_used = ? WHERE id = ?`).bind(Date.now(), hook.id).run();
     return json({ ok: true, severity: parsed.severity });
@@ -992,6 +1010,34 @@ async function route(req: Request, env: Env): Promise<Response> {
     });
   }
 
+  // ---------- Incidents (any member of the channel: being on call is the point) ----------
+  if ((m = path.match(/^\/api\/channels\/([^/]+)\/incidents$/)) && method === "GET") {
+    const ch = await requireMember(env, m[1], me.sub);
+    return json({ incidents: await listIncidents(env, [ch.id], { status: incidentStatusParam(url.searchParams.get("status")), limit: Number(url.searchParams.get("limit") ?? 50) }) });
+  }
+
+  if ((m = path.match(/^\/api\/incidents\/([^/]+)(?:\/(acknowledge|updates|resolve))?$/))) {
+    const r = /^[\w-]{1,64}$/.test(m[1]) ? await getIncident(env, m[1]) : null;
+    if (!r) throw new HttpError(404, "Incident not found");
+    await requireMember(env, r.channel_id, me.sub);
+    const actor = { name: me.name, userId: me.sub, isAgent: false };
+    try {
+      if (!m[2] && method === "GET") return json({ incident: await incidentDetail(env, r) });
+      if (m[2] === "acknowledge" && method === "POST") return json(await acknowledgeIncident(env, r, me.name));
+      if (m[2] === "updates" && method === "POST") {
+        const { text } = await body<{ text?: string }>(req);
+        return json({ incident: await postIncidentUpdate(env, r, actor, String(text ?? "")) });
+      }
+      if (m[2] === "resolve" && method === "POST") {
+        const { note } = await body<{ note?: string }>(req);
+        return json({ incident: await resolveIncident(env, r, actor, String(note ?? "")) });
+      }
+    } catch (err) {
+      if (err instanceof IncidentError) throw new HttpError(err.status, err.message);
+      throw err;
+    }
+  }
+
   // ---------- Alerting: channel settings, webhooks, uptime monitors (changes need a workspace admin) ----------
   if ((m = path.match(/^\/api\/channels\/([^/]+)\/settings$/)) && method === "POST") {
     const ch = await requireChannelAdmin(env, m[1], me.sub);
@@ -1223,6 +1269,10 @@ async function route(req: Request, env: Env): Promise<Response> {
   throw new HttpError(404, "Not found");
 }
 
+function incidentStatusParam(v: string | null): "open" | "resolved" | "all" {
+  return v === "resolved" || v === "all" ? v : "open";
+}
+
 /** Calls with an API token: a token reaches these and nothing else. */
 async function routeV1(req: Request, env: Env, path: string, method: string): Promise<Response> {
   const auth = async (scope: Scope | null) => {
@@ -1233,8 +1283,32 @@ async function routeV1(req: Request, env: Env, path: string, method: string): Pr
       throw err;
     }
   };
-  if (path === "/api/v1/token" && method === "GET") return json(await describeToken(env, await auth(null)));
-  if (path === "/api/v1/monitors" && method === "GET") return json(await listMonitors(env, await auth("monitors:read")));
+  try {
+    let m: RegExpMatchArray | null;
+    if (path === "/api/v1/token" && method === "GET") return json(await describeToken(env, await auth(null)));
+    if (path === "/api/v1/monitors" && method === "GET") return json(await listMonitors(env, await auth("monitors:read")));
+    if (path === "/api/v1/incidents" && method === "GET") {
+      const token = await auth("incidents:read");
+      const q = new URL(req.url).searchParams;
+      return json({ incidents: await tokenIncidents(env, token, incidentStatusParam(q.get("status")), Number(q.get("limit") ?? 50)) });
+    }
+    if ((m = path.match(/^\/api\/v1\/incidents\/([^/]+)$/)) && method === "GET") {
+      return json({ incident: await tokenIncidentDetail(env, await auth("incidents:read"), m[1]) });
+    }
+    if ((m = path.match(/^\/api\/v1\/incidents\/([^/]+)\/(acknowledge|updates|resolve)$/)) && method === "POST") {
+      const token = await auth("incidents:write");
+      if (m[2] === "acknowledge") return json(await tokenAcknowledge(env, token, m[1]));
+      const input = await body<{ text?: string; note?: string }>(req);
+      if (m[2] === "updates") {
+        await limit(env, `incident-update:${token.id}`, 30, 3600_000, "A token can post 30 incident updates an hour");
+        return json({ incident: await tokenUpdate(env, token, m[1], String(input.text ?? "")) });
+      }
+      return json({ incident: await tokenResolve(env, token, m[1], String(input.note ?? input.text ?? "")) });
+    }
+  } catch (err) {
+    if (err instanceof IncidentError) throw new HttpError(err.status, err.message);
+    throw err;
+  }
   throw new HttpError(404, "Not found");
 }
 

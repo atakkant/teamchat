@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AppState } from "react-native";
-import { socketUrl, type Attachment, type ChatMessage, type ServerFrame } from "./api";
+import { api, socketUrl, type Attachment, type ChatMessage, type IncidentSummary, type ServerFrame } from "./api";
 
 export interface UiMessage extends ChatMessage {
   streaming?: boolean;
@@ -16,6 +16,7 @@ export function useChannel(channelId: string, token: string | null) {
   const [online, setOnline] = useState<string[]>([]);
   const [typing, setTyping] = useState<string[]>([]);
   const [connected, setConnected] = useState(false);
+  const [incidents, setIncidents] = useState<Record<string, IncidentSummary>>({});
   const wsRef = useRef<WebSocket | null>(null);
   const typingTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
 
@@ -37,6 +38,13 @@ export function useChannel(channelId: string, token: string | null) {
           // Replaces everything, including half-streamed AI bubbles: the server re-sends any
           // reply that is still streaming (with its text so far) right after the history.
           setMessages(f.messages);
+          // Incident status for the alert cards (open, acknowledged, resolved, how many alerts).
+          api<{ incidents: IncidentSummary[] }>(`/api/channels/${encodeURIComponent(channelId)}/incidents?status=all&limit=200`, token)
+            .then(({ incidents: list }) => setIncidents(Object.fromEntries(list.map((i) => [i.id, i]))))
+            .catch(() => {});
+          break;
+        case "incident":
+          setIncidents((prev) => ({ ...prev, [f.incident.id]: f.incident }));
           break;
         case "message":
           clearTyping(f.message.userName);
@@ -159,5 +167,5 @@ export function useChannel(channelId: string, token: string | null) {
     setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, ack } : m)));
   }, []);
 
-  return { messages, online, typing, connected, send, sendTyping, markAcked };
+  return { messages, online, typing, connected, send, sendTyping, markAcked, incidents };
 }

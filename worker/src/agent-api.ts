@@ -1,4 +1,16 @@
-import { type ApiToken, tokenChannels } from "./tokens";
+import { redact } from "./redact";
+import {
+  type Actor,
+  IncidentError,
+  acknowledgeIncident,
+  getIncident,
+  incidentDetail,
+  listIncidents,
+  postIncidentUpdate,
+  resolveIncident,
+  type IncidentRow,
+} from "./incidents";
+import { type ApiToken, agentIdentity, tokenChannels } from "./tokens";
 import type { Env } from "./types";
 
 /**
@@ -79,7 +91,47 @@ export async function listMonitors(env: Env, token: ApiToken) {
       status: h.status,
       lastPing: h.last_ping,
       lastChange: h.last_change,
-      lastMessage: h.last_message,
+      lastMessage: h.last_message ? redact(h.last_message) : null,
     })),
   };
+}
+
+// ---------- Incidents ----------
+
+
+export function agentActor(token: ApiToken): Actor {
+  const a = agentIdentity(token);
+  return { name: a.name, userId: `bot:${a.id}`, isAgent: true };
+}
+
+export async function tokenIncidents(env: Env, token: ApiToken, status: "open" | "resolved" | "all" = "open", limit = 50) {
+  const channels = await tokenChannels(env, token);
+  const names = new Map(channels.map((c) => [c.id, c.name]));
+  const list = await listIncidents(env, channels.map((c) => c.id), { status, limit });
+  return list.map((i) => ({ ...i, channel: names.get(i.channelId) ?? null }));
+}
+
+/** The incident, if it's in one of the token's channels. Anything else looks like it doesn't exist. */
+export async function tokenIncident(env: Env, token: ApiToken, id: string): Promise<IncidentRow> {
+  const r = /^[\w-]{1,64}$/.test(id) ? await getIncident(env, id) : null;
+  if (!r || r.workspace_id !== token.workspaceId) throw new IncidentError(404, "Incident not found");
+  const channels = await tokenChannels(env, token);
+  if (!channels.some((c) => c.id === r.channel_id)) throw new IncidentError(404, "Incident not found");
+  return r;
+}
+
+export async function tokenIncidentDetail(env: Env, token: ApiToken, id: string) {
+  return incidentDetail(env, await tokenIncident(env, token, id));
+}
+
+export async function tokenAcknowledge(env: Env, token: ApiToken, id: string) {
+  return acknowledgeIncident(env, await tokenIncident(env, token, id), agentActor(token).name);
+}
+
+export async function tokenUpdate(env: Env, token: ApiToken, id: string, text: string) {
+  return postIncidentUpdate(env, await tokenIncident(env, token, id), agentActor(token), text);
+}
+
+export async function tokenResolve(env: Env, token: ApiToken, id: string, note: string) {
+  return resolveIncident(env, await tokenIncident(env, token, id), agentActor(token), note);
 }

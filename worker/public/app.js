@@ -8,6 +8,7 @@ const state = {
   workspaces: [],
   workspaceId: localStorage.getItem("workspaceId"),
   role: "member", // your role in the current workspace: owner, admin or member
+  incidents: new Map(), // incident id -> summary, for the incident cards in the open channel
   current: null, // { id, name, kind }
   ws: null,
   reconnectDelay: 1000,
@@ -611,6 +612,7 @@ function renderStreaming(id) {
 function handleFrame(f) {
   switch (f.type) {
     case "history":
+      loadIncidents();
       $("messages").replaceChildren();
       if (!f.messages.length) showEmptyState();
       for (const m of f.messages) appendMessage(m);
@@ -644,6 +646,10 @@ function handleFrame(f) {
       }
       break;
     }
+    case "incident":
+      state.incidents.set(f.incident.id, f.incident);
+      refreshIncidentBars(f.incident.id);
+      break;
     case "ack": {
       const el = document.querySelector(`[data-msg-id="${f.id}"] .ack-area`);
       if (el) el.replaceWith(renderAck(f.id, f.ack));
@@ -717,7 +723,9 @@ function renderAck(messageId, ack) {
   area.className = "ack-area";
   if (ack) {
     area.classList.add("acked");
-    area.textContent = ack.by === "resolved automatically" ? `✓ Resolved automatically · ${fmtWhen(ack.at)}` : `✓ Acknowledged by ${ack.by} · ${fmtWhen(ack.at)}`;
+    area.textContent = ack.by.startsWith("resolved ")
+      ? `✓ ${ack.by[0].toUpperCase()}${ack.by.slice(1)} · ${fmtWhen(ack.at)}`
+      : `✓ Acknowledged by ${ack.by} · ${fmtWhen(ack.at)}`;
     return area;
   }
   const btn = document.createElement("button");
@@ -774,6 +782,9 @@ function renderMessage(m, cont = false) {
     );
     body.append(meta, el("div", "text", m.text));
     if (m.alert.severity === "critical" || m.alert.severity === "warning") body.append(renderAck(m.id, m.ack));
+    if (m.alert.incidentId && (m.alert.severity === "critical" || m.alert.severity === "warning")) {
+      body.append(renderIncidentBar(m.alert.incidentId));
+    }
     row.append(avatar, body);
     return row;
   }
@@ -1506,3 +1517,105 @@ $("token-form").onsubmit = async (e) => {
     $("token-error").textContent = err.message;
   }
 };
+
+// ---------- Incidents ----------
+const INCIDENT_STATUS = { open: "Open", acknowledged: "Acknowledged", resolved: "Resolved" };
+
+async function loadIncidents() {
+  const channelId = state.current?.id;
+  if (!channelId || state.current.kind === "dm") return;
+  try {
+    const { incidents } = await api(`/api/channels/${channelId}/incidents?status=all&limit=200`);
+    if (state.current?.id !== channelId) return;
+    state.incidents = new Map(incidents.map((i) => [i.id, i]));
+    refreshIncidentBars();
+  } catch {
+    /* cards just show without status */
+  }
+}
+
+function refreshIncidentBars(id) {
+  const sel = id ? `.incident-bar[data-incident-id="${id}"]` : ".incident-bar";
+  document.querySelectorAll(sel).forEach((bar) => bar.replaceWith(renderIncidentBar(bar.dataset.incidentId)));
+}
+
+function renderIncidentBar(incidentId) {
+  const bar = el("div", "incident-bar");
+  bar.dataset.incidentId = incidentId;
+  const inc = state.incidents.get(incidentId);
+  if (inc) {
+    bar.append(el("span", `incident-status st-${inc.status}`, INCIDENT_STATUS[inc.status] ?? inc.status));
+    if (inc.alertCount > 1) bar.append(el("span", "muted small", `${inc.alertCount} alerts`));
+  }
+  const btn = (label, fn) => {
+    const b = el("button", "link small", label);
+    b.type = "button";
+    b.onclick = () => attempt(fn);
+    return b;
+  };
+  bar.append(btn("Details", () => showIncident(incidentId)));
+  if (inc && inc.status !== "resolved") {
+    bar.append(
+      btn("Post update", async () => {
+        const v = await ui.form({ title: "Post an update", text: "Everyone in the channel sees it, and it's added to the incident's timeline.", fields: [{ name: "text", label: "Update", placeholder: "Rolled back the deploy; watching errors" }], submit: "Post" });
+        if (v) await api(`/api/incidents/${incidentId}/updates`, { method: "POST", json: { text: v.text } });
+      }),
+      btn("Resolve", async () => {
+        const v = await ui.form({ title: "Resolve this incident?", text: "This stops its reminders and tells the channel.", fields: [{ name: "note", label: "What fixed it (optional)", required: false }], submit: "Resolve" });
+        if (v) await api(`/api/incidents/${incidentId}/resolve`, { method: "POST", json: { note: v.note } });
+      }),
+    );
+  }
+  return bar;
+}
+
+const EVENT_LABEL = { alert: "Alert", repeat: "Fired again", escalated: "Escalated to critical", ack: "Acknowledged", update: "Update", triage: "AI triage", resolve: "Resolved" };
+
+async function showIncident(incidentId) {
+  const { incident: inc } = await api(`/api/incidents/${incidentId}`);
+  $("incident-title").textContent = inc.title;
+  $("incident-meta").textContent = [
+    INCIDENT_STATUS[inc.status],
+    inc.severity,
+    `${inc.source.type}: ${inc.source.name}`,
+    inc.alertCount > 1 ? `${inc.alertCount} alerts` : null,
+    `opened ${fmtWhen(inc.openedAt)}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  $("incident-timeline").replaceChildren(
+    ...inc.timeline.map((e) => {
+      const li = el("li", `ev-${e.type}`);
+      const head = el("div", "ev-head");
+      head.append(el("strong", "", EVENT_LABEL[e.type] ?? e.type), el("span", "muted small", `${e.actor ? `${e.actor} · ` : ""}${fmtWhen(e.at)}`));
+      li.append(head);
+      if (e.text) {
+        const t = el("div", "ev-text");
+        if (e.type === "triage") {
+          li.append(el("span", "tag", "AI"));
+          t.innerHTML = renderMarkdown(e.text);
+        } else t.textContent = e.text;
+        li.append(t);
+      }
+      const ev = e.data?.evidence;
+      if (ev) {
+        const pre = el("pre", "ev-data");
+        pre.textContent = Object.entries(ev)
+          .filter(([, v]) => v !== null && v !== undefined && v !== "")
+          .map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`)
+          .join("\n");
+        li.append(pre);
+      }
+      if (e.data?.payload) {
+        const d = el("details");
+        d.append(el("summary", "small", "Raw payload (secrets redacted)"));
+        const pre = el("pre", "ev-data", e.data.payload);
+        d.append(pre);
+        li.append(d);
+      }
+      return li;
+    }),
+  );
+  $("incident-dialog").showModal();
+}
+$("incident-close").onclick = () => $("incident-dialog").close();

@@ -33,13 +33,14 @@ export async function recordPing(env: Env, token: string, failed: boolean, messa
   const detail = message.trim().slice(0, 2000);
 
   if (failed) {
-    // Alert on every reported failure: each one is a separate failed run.
+    // Every reported failure is an alert. While the incident is open, later failures fold into it.
     await postAlert(
       env,
       h.channel_id,
       bot(h),
       { severity: "critical", title: `${h.name} reported a failure`, source: h.name },
       detail || "The job called its /fail URL.",
+      { payload: message || undefined, evidence: { heartbeat: h.name, periodSec: h.period_sec, lastPing: h.last_ping } },
     );
     await env.DB.prepare(
       `UPDATE heartbeats SET status = 'failed', last_ping = ?, last_message = ?,
@@ -102,6 +103,7 @@ export async function checkHeartbeats(env: Env, now = Date.now()): Promise<void>
       bot(h),
       { severity: "critical", title: `${h.name} missed its check-in`, source: h.name },
       text,
+      { evidence: { heartbeat: h.name, periodSec: h.period_sec, graceSec: h.grace_sec, lastPing: h.last_ping } },
     );
     await env.DB.prepare(`UPDATE heartbeats SET status = 'late', last_change = ? WHERE id = ?`).bind(now, h.id).run();
   }
