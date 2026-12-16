@@ -362,6 +362,7 @@ async function switchWorkspace(id) {
   await Promise.all([loadChannels(), loadMentionNames()]);
   const last = state.channels.find((c) => c.id === localStorage.getItem(`lastChannel:${id}`)) || state.channels[0];
   if (last) openChannel(last);
+  maybeShowWelcome().catch(() => {});
 }
 
 async function acceptInvite(code) {
@@ -378,6 +379,7 @@ async function loadChannels() {
   state.role = workspace.role;
   $("me-role").textContent = workspace.role;
   $("open-tokens").classList.toggle("hidden", !(workspace.role === "owner" || workspace.role === "admin"));
+  $("open-welcome").classList.toggle("hidden", !(workspace.role === "owner" || workspace.role === "admin"));
   const render = (el, items, onClick, prefix, extra) => {
     el.replaceChildren(
       ...items.map((c) => {
@@ -1114,7 +1116,7 @@ $("test-alert").onclick = async () => {
   status.className = "small muted";
   try {
     const r = await api(`/api/channels/${state.current.id}/test-alert`, { method: "POST" });
-    status.textContent = `Sent. ${r.devices} phone${r.devices === 1 ? "" : "s"} registered in this channel.`;
+    status.textContent = `Sent. ${r.devices} phone${r.devices === 1 ? "" : "s"}, browser${r.devices === 1 ? "" : "s"} or alert route${r.devices === 1 ? "" : "s"} registered in this channel.`;
     status.className = "small ok";
   } catch (err) {
     status.textContent = err.message;
@@ -1845,5 +1847,115 @@ $("phone-test").onclick = async () => {
     await loadRoutes();
   } catch (err) {
     $("phone-test-status").textContent = err.message;
+  }
+};
+
+
+// ---------- First-run checklist (owners and admins) ----------
+const welcomeKey = () => `welcomeDone:${state.workspaceId}`;
+function safeGet(k) {
+  try {
+    return localStorage.getItem(k);
+  } catch {
+    return null;
+  }
+}
+
+async function maybeShowWelcome() {
+  if (!(state.role === "owner" || state.role === "admin") || safeGet(welcomeKey())) return;
+  const o = await api(`/api/workspaces/${state.workspaceId}/onboarding`);
+  const set = o.sources.monitors + o.sources.heartbeats + o.sources.webhooks > 0 && o.phone.webPush + o.phone.routes + o.phone.appDevices > 0;
+  if (set) return; // already set up (for example, before this checklist existed)
+  if (!document.querySelector("dialog[open]")) openWelcome(o);
+}
+
+function renderWelcome(o) {
+  const done = (id, ok) => $(id).classList.toggle("done", !!ok);
+  const sources = o.sources.monitors + o.sources.heartbeats + o.sources.webhooks;
+  done("step-monitor", sources > 0);
+  $("welcome-monitor-status").textContent = sources
+    ? `Watching: ${o.sources.monitors} monitor${o.sources.monitors === 1 ? "" : "s"}, ${o.sources.heartbeats} heartbeat${o.sources.heartbeats === 1 ? "" : "s"}, ${o.sources.webhooks} webhook${o.sources.webhooks === 1 ? "" : "s"}.`
+    : "";
+  const phone = o.phone.webPush + o.phone.routes + o.phone.appDevices;
+  done("step-phone", phone > 0);
+  $("welcome-phone-status").textContent = phone
+    ? [o.phone.webPush && `${o.phone.webPush} browser${o.phone.webPush === 1 ? "" : "s"}`, o.phone.routes && `${o.phone.routes} route${o.phone.routes === 1 ? "" : "s"}`, o.phone.appDevices && `${o.phone.appDevices} app device${o.phone.appDevices === 1 ? "" : "s"}`].filter(Boolean).join(", ")
+    : "";
+  done("step-ai", o.ai.triage || o.tokens > 0);
+  const names = { anthropic: "Claude", gemini: "Gemini", "workers-ai": "Llama on Workers AI" };
+  $("welcome-ai-status").textContent = o.ai.triage
+    ? `AI triage is on (${names[o.ai.triage]}): new incidents get a short AI first look, billed to that provider key.`
+    : "AI triage is off: no AI key is set on the server. To turn it on, add ANTHROPIC_API_KEY (or GEMINI_API_KEY) as a secret on the Worker (Cloudflare dashboard → your Worker → Settings → Variables and Secrets, or `npx wrangler secret put ANTHROPIC_API_KEY`). Everything else works without it.";
+  $("welcome-token-status").textContent = o.tokens ? `${o.tokens} token${o.tokens === 1 ? "" : "s"} active.` : "";
+  state.welcomeAlertChannel = o.alertChannel;
+}
+
+async function refreshWelcome() {
+  renderWelcome(await api(`/api/workspaces/${state.workspaceId}/onboarding`));
+}
+
+function openWelcome(o) {
+  if (o) renderWelcome(o);
+  $("welcome-dialog").showModal();
+  if (!o) attempt(refreshWelcome);
+}
+
+async function ensureAlertChannel() {
+  if (state.welcomeAlertChannel) return state.welcomeAlertChannel;
+  const existing = state.channels.find((c) => c.name === "alerts" && c.kind !== "dm");
+  const ch = existing ?? (await api("/api/channels", { method: "POST", json: { name: "alerts", kind: "private", workspaceId: state.workspaceId } })).channel;
+  await api(`/api/channels/${ch.id}/settings`, { method: "POST", json: { notify: "all" } });
+  await loadChannels();
+  state.welcomeAlertChannel = ch;
+  return ch;
+}
+
+$("open-welcome").onclick = () => {
+  $("me-menu").classList.add("hidden");
+  openWelcome();
+};
+$("welcome-close").onclick = () => $("welcome-dialog").close();
+$("welcome-done").onclick = () => {
+  try {
+    localStorage.setItem(welcomeKey(), "1");
+  } catch {
+    /* storage blocked */
+  }
+  $("welcome-dialog").close();
+};
+$("welcome-monitor").onsubmit = async (e) => {
+  e.preventDefault();
+  const status = $("welcome-monitor-status");
+  status.textContent = "Checking…";
+  try {
+    const ch = await ensureAlertChannel();
+    const target = e.target.url.value.trim();
+    const r = await api(`/api/channels/${ch.id}/monitors`, { method: "POST", json: { name: new URL(target).host, url: target } });
+    e.target.reset();
+    await refreshWelcome();
+    const ok = r.firstCheck?.ok;
+    status.textContent = `Watching ${target} in #${ch.name}${ok === true ? ": it's up." : ok === false ? `: the first check failed (${r.firstCheck.error || r.firstCheck.statusCode || "no answer"}). You'll get an alert if it stays down.` : "."}`;
+  } catch (err) {
+    status.textContent = err.message;
+  }
+};
+$("welcome-phone").onclick = () => $("open-phone").onclick();
+$("phone-dialog").addEventListener("close", () => {
+  if ($("welcome-dialog").open) attempt(refreshWelcome);
+});
+$("welcome-token").onclick = () => $("open-tokens").onclick();
+$("tokens-dialog").addEventListener("close", () => {
+  if ($("welcome-dialog").open) attempt(refreshWelcome);
+});
+$("welcome-test").onclick = async () => {
+  const status = $("welcome-test-status");
+  status.textContent = "Sending…";
+  try {
+    const ch = await ensureAlertChannel();
+    const r = await api(`/api/channels/${ch.id}/test-alert`, { method: "POST" });
+    $("step-test").classList.add("done");
+    status.textContent = r.devices ? `Sent to #${ch.name}. Check your phone, and tap Acknowledge.` : `Posted in #${ch.name}, but no phone, browser or route is set up yet (step 2).`;
+  } catch (err) {
+    status.textContent = err.message;
   }
 };

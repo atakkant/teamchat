@@ -76,6 +76,7 @@
         <button class="icon" id="me-button" title="Account" aria-haspopup="menu"><svg class="i"><use href="#i-dots"/></svg></button>
         <div class="menu-pop hidden" id="me-menu" role="menu">
           <button id="open-people"><svg class="i"><use href="#i-users"/></svg>People &amp; invites</button>
+          <button id="open-welcome" class="hidden"><svg class="i"><use href="#i-logo"/></svg>Get started</button>
           <button id="open-phone"><svg class="i"><use href="#i-bell"/></svg>Phone alerts</button>
           <button id="open-tokens" class="hidden"><svg class="i"><use href="#i-key"/></svg>AI and agents</button>
           <button id="open-sessions"><svg class="i"><use href="#i-devices"/></svg>Signed-in devices</button>
@@ -199,6 +200,45 @@
       <p class="muted small">Paste this into Claude Code, Cursor or another coding agent, in your app's repository. It asks the agent to investigate and propose a fix for you to review, and not to deploy anything.</p>
       <textarea id="brief-text" readonly rows="16"></textarea>
       <div class="hook-actions"><button type="button" class="btn" id="copy-brief">Copy brief</button> <span class="small" id="brief-status"></span></div>
+    </div>
+  </dialog>
+
+  <dialog id="welcome-dialog">
+    <div class="card settings">
+      <div class="settings-head">
+        <h3>Get started</h3>
+        <button class="icon" id="welcome-close" title="Close"><svg class="i"><use href="#i-x"/></svg></button>
+      </div>
+      <p class="muted small">Four steps to being on call for your app, with your AI agent as first responder. You can come back here from the account menu → <strong>Get started</strong>.</p>
+      <ol class="steps">
+        <li id="step-monitor">
+          <h4><span class="tick"></span>Watch your app</h4>
+          <p class="muted small">TeamChat checks this URL every minute and alerts you when it's down. It goes into an alert channel (one is created for you if you don't have one).</p>
+          <form id="welcome-monitor" class="inline-form">
+            <input name="url" type="url" required placeholder="https://myapp.com" autocomplete="off" />
+            <button type="submit" class="btn">Start watching</button>
+          </form>
+          <p class="small" id="welcome-monitor-status"></p>
+          <p class="muted small">App errors too: there are snippets for Node, Next.js, browsers and Python, and Sentry works out of the box (see <a href="https://github.com/atakkant/teamchat/tree/main/examples/error-reporting" target="_blank" rel="noopener">examples/error-reporting</a>).</p>
+        </li>
+        <li id="step-phone">
+          <h4><span class="tick"></span>Choose how you're woken up</h4>
+          <p class="muted small">Browser push (works on phones too, no app install), ntfy or Telegram.</p>
+          <div class="hook-actions"><button type="button" class="btn" id="welcome-phone">Set up phone alerts</button> <span class="small" id="welcome-phone-status"></span></div>
+        </li>
+        <li id="step-ai">
+          <h4><span class="tick"></span>Connect AI (optional)</h4>
+          <p class="muted small" id="welcome-ai-status"></p>
+          <p class="muted small">Give your coding agent (Claude Code, Cursor, …) a token so it can read incidents over MCP, investigate and propose a fix you approve. It never deploys.</p>
+          <div class="hook-actions"><button type="button" id="welcome-token">Create a token for your agent</button> <span class="small" id="welcome-token-status"></span></div>
+        </li>
+        <li id="step-test">
+          <h4><span class="tick"></span>Send a test alert</h4>
+          <p class="muted small">A critical test alert in your alert channel, through every route you set up. Acknowledge it from your phone to see the whole loop.</p>
+          <div class="hook-actions"><button type="button" class="btn" id="welcome-test">Send a test alert</button> <span class="small" id="welcome-test-status"></span></div>
+        </li>
+      </ol>
+      <div class="hook-actions"><button type="button" id="welcome-done">I'm done, don't show this again</button></div>
     </div>
   </dialog>
 

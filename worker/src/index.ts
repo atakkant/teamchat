@@ -899,6 +899,36 @@ async function route(req: Request, env: Env): Promise<Response> {
     return json({ ok: true });
   }
 
+  // ---------- First-run checklist (workspace admins): what's set up so far ----------
+  if ((m = path.match(/^\/api\/workspaces\/([^/]+)\/onboarding$/)) && method === "GET") {
+    const ws = await requireWorkspace(env, m[1], me.sub, "admin");
+    const count = async (sql: string, ...args: unknown[]) =>
+      (await env.DB.prepare(sql).bind(...args).first<{ n: number }>())?.n ?? 0;
+    const [alertChannel, monitors, heartbeats, webhooks, webPush, routes, devices, tokens, triage] = await Promise.all([
+      env.DB.prepare(
+        `SELECT c.id, c.name FROM channels c JOIN memberships m ON m.channel_id = c.id AND m.user_id = ?
+         WHERE c.workspace_id = ? AND c.notify = 'all' AND c.kind != 'dm' ORDER BY c.created_at LIMIT 1`,
+      )
+        .bind(me.sub, ws.id)
+        .first<{ id: string; name: string }>(),
+      count(`SELECT COUNT(*) AS n FROM monitors m JOIN channels c ON c.id = m.channel_id WHERE c.workspace_id = ?`, ws.id),
+      count(`SELECT COUNT(*) AS n FROM heartbeats h JOIN channels c ON c.id = h.channel_id WHERE c.workspace_id = ?`, ws.id),
+      count(`SELECT COUNT(*) AS n FROM webhooks h JOIN channels c ON c.id = h.channel_id WHERE c.workspace_id = ?`, ws.id),
+      count(`SELECT COUNT(*) AS n FROM web_push_subscriptions WHERE user_id = ?`, me.sub),
+      count(`SELECT COUNT(*) AS n FROM alert_routes WHERE user_id = ?`, me.sub),
+      count(`SELECT COUNT(*) AS n FROM push_tokens WHERE user_id = ?`, me.sub),
+      count(`SELECT COUNT(*) AS n FROM api_tokens WHERE workspace_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`, ws.id, Date.now()),
+      env.DB.prepare(`SELECT triage_provider FROM workspaces WHERE id = ?`).bind(ws.id).first<{ triage_provider: string | null }>(),
+    ]);
+    return json({
+      alertChannel,
+      sources: { monitors, heartbeats, webhooks },
+      phone: { webPush, routes, appDevices: devices },
+      ai: { triage: resolveProvider(env, triage?.triage_provider ?? null), keys: { anthropic: !!env.ANTHROPIC_API_KEY, gemini: !!env.GEMINI_API_KEY } },
+      tokens,
+    });
+  }
+
   // ---------- AI triage setting (workspace admins) ----------
   if ((m = path.match(/^\/api\/workspaces\/([^/]+)\/triage$/))) {
     const ws = await requireWorkspace(env, m[1], me.sub, "admin");
@@ -1195,7 +1225,9 @@ async function route(req: Request, env: Env): Promise<Response> {
       `Sent by ${me.name} from the alerts settings. If your phone showed this, alerting works.`,
     );
     const row = await env.DB.prepare(
-      `SELECT COUNT(*) AS n FROM push_tokens WHERE user_id IN (SELECT user_id FROM memberships WHERE channel_id = ?)`,
+      `SELECT (SELECT COUNT(*) FROM push_tokens WHERE user_id IN (SELECT user_id FROM memberships WHERE channel_id = ?1))
+            + (SELECT COUNT(*) FROM web_push_subscriptions WHERE user_id IN (SELECT user_id FROM memberships WHERE channel_id = ?1))
+            + (SELECT COUNT(*) FROM alert_routes WHERE user_id IN (SELECT user_id FROM memberships WHERE channel_id = ?1)) AS n`,
     )
       .bind(ch.id)
       .first<{ n: number }>();
