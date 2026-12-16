@@ -1493,7 +1493,23 @@ $("open-tokens").onclick = async () => {
   );
   $("tokens-dialog").showModal();
   await attempt(loadTokens);
+  await attempt(loadTriage);
 };
+
+function showTriage(r) {
+  $("triage-provider").value = r.provider;
+  const names = { anthropic: "Claude", gemini: "Gemini", "workers-ai": "Llama on Workers AI" };
+  $("triage-status").textContent = r.active
+    ? `On: new incidents are triaged by ${names[r.active]}.`
+    : r.provider === "off"
+      ? "Off."
+      : "Off: no AI key is set on the server for this choice (see the README).";
+}
+async function loadTriage() {
+  showTriage(await api(`/api/workspaces/${state.workspaceId}/triage`));
+}
+$("triage-provider").onchange = () =>
+  attempt(async () => showTriage(await api(`/api/workspaces/${state.workspaceId}/triage`, { method: "POST", json: { provider: $("triage-provider").value } })));
 $("tokens-close").onclick = () => $("tokens-dialog").close();
 $("copy-token").onclick = () => copyText(state.newTokenSecret, $("token-status"));
 

@@ -34,6 +34,9 @@ import {
 import { SCOPES, type Scope, TokenError, generateToken, parseScopes, requireToken } from "./tokens";
 import { buildBrief } from "./brief";
 import { handleMcp } from "./mcp";
+import { registerTriage, resolveProvider } from "./triage";
+
+registerTriage();
 import type { Attachment, Env, NotifyJob } from "./types";
 
 export { ChannelRoom } from "./channel";
@@ -783,6 +786,26 @@ async function route(req: Request, env: Env): Promise<Response> {
     await requireWorkspace(env, inv.workspace_id, me.sub, "admin");
     await env.DB.prepare(`UPDATE invites SET revoked_at = ? WHERE id = ?`).bind(Date.now(), m[1]).run();
     return json({ ok: true });
+  }
+
+  // ---------- AI triage setting (workspace admins) ----------
+  if ((m = path.match(/^\/api\/workspaces\/([^/]+)\/triage$/))) {
+    const ws = await requireWorkspace(env, m[1], me.sub, "admin");
+    const options = ["auto", "off", "anthropic", "gemini", "workers-ai"];
+    if (method === "POST") {
+      const input = await body<{ provider?: string }>(req);
+      if (!options.includes(input.provider ?? "")) throw new HttpError(400, "Choose auto, off, anthropic, gemini or workers-ai");
+      await env.DB.prepare(`UPDATE workspaces SET triage_provider = ? WHERE id = ?`)
+        .bind(input.provider === "auto" ? null : input.provider, ws.id)
+        .run();
+    } else if (method !== "GET") throw new HttpError(405, "Method not allowed");
+    const row = await env.DB.prepare(`SELECT triage_provider FROM workspaces WHERE id = ?`).bind(ws.id).first<{ triage_provider: string | null }>();
+    const setting = row?.triage_provider ?? "auto";
+    return json({
+      provider: setting,
+      active: resolveProvider(env, row?.triage_provider ?? null), // which provider will actually run (null = triage off)
+      available: { anthropic: !!env.ANTHROPIC_API_KEY, gemini: !!env.GEMINI_API_KEY, "workers-ai": !!env.AI },
+    });
   }
 
   // ---------- API tokens (workspace admins) ----------
