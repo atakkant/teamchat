@@ -185,6 +185,18 @@
     </div>
   </dialog>
 
+  <dialog id="brief-dialog">
+    <div class="card settings">
+      <div class="settings-head">
+        <h3>Agent brief</h3>
+        <button class="icon" id="brief-close" title="Close"><svg class="i"><use href="#i-x"/></svg></button>
+      </div>
+      <p class="muted small">Paste this into Claude Code, Cursor or another coding agent, in your app's repository. It asks the agent to investigate and propose a fix for you to review, and not to deploy anything.</p>
+      <textarea id="brief-text" readonly rows="16"></textarea>
+      <div class="hook-actions"><button type="button" class="btn" id="copy-brief">Copy brief</button> <span class="small" id="brief-status"></span></div>
+    </div>
+  </dialog>
+
   <dialog id="tokens-dialog">
     <div class="card settings">
       <div class="settings-head">
@@ -216,6 +228,12 @@
           <button type="button" id="copy-token">Copy token</button>
           <span class="small" id="token-status"></span>
         </div>
+        <p class="small"><strong>Connect a coding agent</strong> (needs the incident scopes). Claude Code, in a terminal:</p>
+        <code id="mcp-claude"></code>
+        <div class="hook-actions"><button type="button" id="copy-mcp-claude">Copy command</button></div>
+        <p class="small">Cursor: add this to <code>.cursor/mcp.json</code> in your project (or <code>~/.cursor/mcp.json</code>):</p>
+        <pre class="snippet" id="mcp-cursor"></pre>
+        <div class="hook-actions"><button type="button" id="copy-mcp-cursor">Copy config</button></div>
       </div>
       <p class="error" id="token-error"></p>
       <h4>Active tokens</h4>

@@ -1509,6 +1509,11 @@ $("token-form").onsubmit = async (e) => {
     });
     state.newTokenSecret = secret;
     $("new-token-secret").textContent = secret;
+    const snip = mcpSnippets(secret);
+    state.mcpClaude = snip.claude;
+    state.mcpCursor = snip.cursor;
+    $("mcp-claude").textContent = snip.claude;
+    $("mcp-cursor").textContent = snip.cursor;
     $("token-status").textContent = "";
     $("new-token").classList.remove("hidden");
     e.target.reset();
@@ -1553,7 +1558,7 @@ function renderIncidentBar(incidentId) {
     b.onclick = () => attempt(fn);
     return b;
   };
-  bar.append(btn("Details", () => showIncident(incidentId)));
+  bar.append(btn("Details", () => showIncident(incidentId)), btn("Agent brief", () => showBrief(incidentId)));
   if (inc && inc.status !== "resolved") {
     bar.append(
       btn("Post update", async () => {
@@ -1619,3 +1624,24 @@ async function showIncident(incidentId) {
   $("incident-dialog").showModal();
 }
 $("incident-close").onclick = () => $("incident-dialog").close();
+
+async function showBrief(incidentId) {
+  const { brief } = await api(`/api/incidents/${incidentId}/brief`);
+  state.brief = brief;
+  $("brief-text").value = brief;
+  $("brief-status").textContent = "";
+  $("brief-dialog").showModal();
+}
+$("brief-close").onclick = () => $("brief-dialog").close();
+$("copy-brief").onclick = () => copyText(state.brief, $("brief-status"));
+
+/** Copy-paste setup for coding agents, shown with a new token. */
+function mcpSnippets(secret) {
+  const url = `${location.origin}/mcp`;
+  return {
+    claude: `claude mcp add --transport http teamchat ${url} --header "Authorization: Bearer ${secret}"`,
+    cursor: JSON.stringify({ mcpServers: { teamchat: { url, headers: { Authorization: `Bearer ${secret}` } } } }, null, 2),
+  };
+}
+$("copy-mcp-claude").onclick = () => copyText(state.mcpClaude, $("token-status"));
+$("copy-mcp-cursor").onclick = () => copyText(state.mcpCursor, $("token-status"));

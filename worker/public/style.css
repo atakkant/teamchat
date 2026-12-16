@@ -380,3 +380,8 @@ dialog .card.settings { width: min(680px, calc(100vw - 32px)); }
 .ev-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 .ev-text { white-space: pre-wrap; margin-top: 2px; }
 .ev-data { font-size: 12px; background: var(--hover); padding: 8px; border-radius: 6px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; margin: 6px 0 0; }
+
+#brief-dialog .card { max-width: 760px; }
+#brief-text { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; border: 1px solid var(--border); border-radius: 8px; padding: 10px; background: var(--hover); color: var(--text); resize: vertical; box-sizing: border-box; }
+pre.snippet { font-size: 12px; background: var(--hover); padding: 8px; border-radius: 6px; overflow-x: auto; margin: 0; }
+#new-token code { word-break: break-all; }
