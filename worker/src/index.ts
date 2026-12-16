@@ -35,6 +35,18 @@ import { SCOPES, type Scope, TokenError, generateToken, parseScopes, requireToke
 import { buildBrief } from "./brief";
 import { handleMcp } from "./mcp";
 import { registerTriage, resolveProvider } from "./triage";
+import {
+  MAX_ROUTES_PER_USER,
+  MAX_WEB_PUSH_PER_USER,
+  RouteError,
+  rememberOrigin,
+  sealRouteConfig,
+  sendToRoute,
+  telegramChats,
+  validateRoute,
+  verifyAckToken,
+} from "./phone";
+import { endpointProblem, sendWebPush, vapidKeys } from "./webpush";
 
 registerTriage();
 import type { Attachment, Env, NotifyJob } from "./types";
@@ -542,6 +554,9 @@ async function route(req: Request, env: Env): Promise<Response> {
     return new Response(obj.body, { headers });
   }
 
+  // ---------- Acknowledge from a notification (web push, ntfy, Telegram): the signed link is the credential ----------
+  if (path === "/api/push/ack") return pushAck(req, env, url, method);
+
   // ---------- Endpoints for API tokens (agents and scripts). Sessions can't use these. ----------
   if (path.startsWith("/api/v1/")) return routeV1(req, env, path, method);
 
@@ -785,6 +800,101 @@ async function route(req: Request, env: Env): Promise<Response> {
     if (!inv) throw new HttpError(404, "Invite not found");
     await requireWorkspace(env, inv.workspace_id, me.sub, "admin");
     await env.DB.prepare(`UPDATE invites SET revoked_at = ? WHERE id = ?`).bind(Date.now(), m[1]).run();
+    return json({ ok: true });
+  }
+
+  // ---------- Phone alerts: browser web push and ntfy/Telegram routes (each person's own) ----------
+  if (path === "/api/push/web/key" && method === "GET") {
+    return json({ publicKey: (await vapidKeys(env)).publicKey });
+  }
+  if (path === "/api/push/web/subscribe" && method === "POST") {
+    const input = await body<{ endpoint?: string; keys?: { p256dh?: string; auth?: string } }>(req);
+    const endpoint = typeof input.endpoint === "string" ? input.endpoint : "";
+    const problem = endpointProblem(env, endpoint);
+    if (problem || endpoint.length > 1000) throw new HttpError(400, problem ?? "That endpoint is too long");
+    const p256dh = input.keys?.p256dh ?? "";
+    const auth = input.keys?.auth ?? "";
+    if (!/^[A-Za-z0-9_-]{80,100}$/.test(p256dh) || !/^[A-Za-z0-9_-]{16,32}$/.test(auth)) throw new HttpError(400, "Invalid subscription keys");
+    await limit(env, `webpush-sub:${me.sub}`, 30, 3600_000, "Too many subscriptions. Try again later.");
+    await rememberOrigin(env, url.origin);
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO web_push_subscriptions (endpoint, user_id, session_id, p256dh, auth, created_at) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, session_id = excluded.session_id, p256dh = excluded.p256dh,
+           auth = excluded.auth, created_at = excluded.created_at`,
+      ).bind(endpoint, me.sub, me.sid, p256dh, auth, Date.now()),
+      env.DB.prepare(
+        `DELETE FROM web_push_subscriptions WHERE user_id = ?1 AND endpoint NOT IN
+           (SELECT endpoint FROM web_push_subscriptions WHERE user_id = ?1 ORDER BY created_at DESC LIMIT ${MAX_WEB_PUSH_PER_USER})`,
+      ).bind(me.sub),
+    ]);
+    return json({ ok: true });
+  }
+  if (path === "/api/push/web/subscribe" && method === "DELETE") {
+    const { endpoint } = await body<{ endpoint?: string }>(req);
+    await env.DB.prepare(`DELETE FROM web_push_subscriptions WHERE endpoint = ? AND user_id = ?`).bind(endpoint ?? "", me.sub).run();
+    return json({ ok: true });
+  }
+  if (path === "/api/push/test" && method === "POST") {
+    // Sends a test notification to all of this person's browsers and routes.
+    await limit(env, `push-test:${me.sub}`, 10, 3600_000, "You can send 10 test notifications an hour");
+    await rememberOrigin(env, url.origin);
+    const { results: subs } = await env.DB.prepare(`SELECT endpoint, p256dh, auth FROM web_push_subscriptions WHERE user_id = ?`)
+      .bind(me.sub)
+      .all<{ endpoint: string; p256dh: string; auth: string }>();
+    const { results: routes } = await env.DB.prepare(`SELECT id, user_id, kind, config, min_severity FROM alert_routes WHERE user_id = ?`)
+      .bind(me.sub)
+      .all<{ id: string; user_id: string; kind: "ntfy" | "telegram"; config: string; min_severity: "critical" | "warning" }>();
+    const title = "Test alert from TeamChat";
+    const text = "If this reached your phone, critical alerts will too.";
+    const web = await Promise.all(subs.map((s) => sendWebPush(env, s, { title: `🔴 ${title}`, body: text, tag: "test", severity: "critical", url: "/" }, { urgency: "high" })));
+    const gone = subs.filter((_, i) => web[i] === "gone").map((s) => s.endpoint);
+    if (gone.length) await env.DB.prepare(`DELETE FROM web_push_subscriptions WHERE endpoint IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(gone)).run();
+    const routed = await Promise.all(routes.map((r) => sendToRoute(env, r, { severity: "critical", title, body: text, ackUrl: null, openUrl: url.origin })));
+    return json({ webPush: { sent: web.filter((r) => r === "ok").length, failed: web.filter((r) => r !== "ok").length }, routes: { sent: routed.filter(Boolean).length, failed: routed.filter((r) => !r).length } });
+  }
+  if (path === "/api/routes" && method === "GET") {
+    const { results } = await env.DB.prepare(
+      `SELECT id, kind, label, min_severity AS minSeverity, created_at AS createdAt, last_ok AS lastOk, last_error AS lastError
+       FROM alert_routes WHERE user_id = ? ORDER BY created_at`,
+    )
+      .bind(me.sub)
+      .all();
+    const { results: subs } = await env.DB.prepare(`SELECT endpoint FROM web_push_subscriptions WHERE user_id = ?`).bind(me.sub).all<{ endpoint: string }>();
+    return json({ routes: results, webPushEndpoints: subs.map((s) => s.endpoint) });
+  }
+  if (path === "/api/routes" && method === "POST") {
+    const input = await body<Record<string, unknown>>(req);
+    await limit(env, `route-create:${me.sub}`, 20, 3600_000, "You can add 20 alert routes an hour");
+    const count = await env.DB.prepare(`SELECT COUNT(*) AS n FROM alert_routes WHERE user_id = ?`).bind(me.sub).first<{ n: number }>();
+    if ((count?.n ?? 0) >= MAX_ROUTES_PER_USER) throw new HttpError(403, `You can have up to ${MAX_ROUTES_PER_USER} alert routes`);
+    let route;
+    try {
+      route = validateRoute(env, input.kind, input);
+    } catch (err) {
+      if (err instanceof RouteError) throw new HttpError(400, err.message);
+      throw err;
+    }
+    const minSeverity = input.minSeverity === "critical" ? "critical" : "warning";
+    const id = crypto.randomUUID();
+    await rememberOrigin(env, url.origin);
+    await env.DB.prepare(`INSERT INTO alert_routes (id, user_id, kind, label, config, min_severity, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .bind(id, me.sub, route.kind, route.label, await sealRouteConfig(env, route.config), minSeverity, Date.now())
+      .run();
+    return json({ route: { id, kind: route.kind, label: route.label, minSeverity } }, 201);
+  }
+  if (path === "/api/routes/telegram/chats" && method === "POST") {
+    const { botToken } = await body<{ botToken?: string }>(req);
+    await limit(env, `tg-chats:${me.sub}`, 20, 3600_000, "Try again in a while");
+    try {
+      return json({ chats: await telegramChats(env, (botToken ?? "").trim()) });
+    } catch (err) {
+      if (err instanceof RouteError) throw new HttpError(400, err.message);
+      throw err;
+    }
+  }
+  if ((m = path.match(/^\/api\/routes\/([^/]+)$/)) && method === "DELETE") {
+    await env.DB.prepare(`DELETE FROM alert_routes WHERE id = ? AND user_id = ?`).bind(m[1], me.sub).run();
     return json({ ok: true });
   }
 
@@ -1300,6 +1410,67 @@ function incidentStatusParam(v: string | null): "open" | "resolved" | "all" {
 }
 
 /** Calls with an API token: a token reaches these and nothing else. */
+const ACK_PAGE_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+
+function ackPage(title: string, text: string, form?: string, status = 200): Response {
+  const esc = (v: string) => v.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(title)}</title><style>body{font:16px system-ui,sans-serif;max-width:28rem;margin:15vh auto;padding:0 1rem;color:#1d1c1d}
+button{font:inherit;padding:.7rem 1.4rem;border:0;border-radius:8px;background:#e01e5a;color:#fff;cursor:pointer}</style></head>
+<body><h1>${esc(title)}</h1><p>${esc(text)}</p>${form ?? ""}</body></html>`;
+  return new Response(html, {
+    status,
+    headers: { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": ACK_PAGE_CSP, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff" },
+  });
+}
+
+/**
+ * Acknowledge links in web push, ntfy and Telegram notifications. GET shows a page with a button
+ * (link previews and prefetchers mustn't acknowledge anything); POST acknowledges. The signed token
+ * names the alert and the person, expires after a day, and still requires that person to be in the
+ * channel and its workspace.
+ */
+async function pushAck(req: Request, env: Env, url: URL, method: string): Promise<Response> {
+  const type = req.headers.get("Content-Type") ?? "";
+  const fromForm = method === "POST" && type.includes("application/x-www-form-urlencoded");
+  let token = url.searchParams.get("t") ?? "";
+  if (method === "POST" && !token) {
+    if (fromForm) token = String((await req.formData()).get("t") ?? "");
+    else token = (await body<{ t?: string }>(req)).t ?? "";
+  }
+  const html = method === "GET" || fromForm;
+  if (method !== "GET" && method !== "POST") throw new HttpError(405, "Method not allowed");
+  await limit(env, `push-ack:${clientIp(req)}`, 60, 600_000, "Too many requests. Try again in a few minutes.");
+  const claims = await verifyAckToken(env, token);
+  if (!claims) {
+    if (html) return ackPage("Link expired", "This acknowledge link has expired. Open TeamChat to acknowledge the alert.", undefined, 403);
+    throw new HttpError(403, "This acknowledge link has expired");
+  }
+  if (method === "GET") {
+    const esc = token.replace(/[^A-Za-z0-9._-]/g, "");
+    return ackPage("Acknowledge this alert?", "This stops the reminder pushes and tells the channel you're on it.", `<form method="post" action="/api/push/ack"><input type="hidden" name="t" value="${esc}"><button type="submit">Acknowledge</button></form>`);
+  }
+  const user = await env.DB.prepare(`SELECT id, name FROM users WHERE id = ?`).bind(claims.u).first<{ id: string; name: string }>();
+  const ch = user ? await requireMember(env, claims.c, user.id).catch(() => null) : null;
+  if (!user || !ch) {
+    if (html) return ackPage("Can't acknowledge", "You're no longer in this channel.", undefined, 403);
+    throw new HttpError(403, "You're no longer in this channel");
+  }
+  const res = await toChannel(env, ch, { sub: user.id, name: user.name, sid: "" } as SessionUser, "/ack", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ messageId: claims.m }),
+  });
+  const data = (await res.json()) as { error?: string; ack?: { by: string }; alreadyAcked?: boolean };
+  if (html) {
+    if (!res.ok) return ackPage("Can't acknowledge", data.error ?? "Open TeamChat to see this alert.", undefined, res.status);
+    return data.alreadyAcked
+      ? ackPage("Already acknowledged", `${data.ack?.by ?? "Someone"} is already on it.`)
+      : ackPage("Acknowledged", "Reminders have stopped. The channel can see you're on it.");
+  }
+  return json(data, res.status);
+}
+
 async function routeV1(req: Request, env: Env, path: string, method: string): Promise<Response> {
   const auth = async (scope: Scope | null) => {
     try {

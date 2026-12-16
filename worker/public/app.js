@@ -16,6 +16,16 @@ const state = {
   pendingFile: null,
 };
 
+// Opened from a notification ("#open=<workspace>:<channel>"): start in that workspace and channel.
+{
+  const m = location.hash.match(/open=([\w-]+):([\w-]+)/);
+  if (m) {
+    state.workspaceId = m[1];
+    localStorage.setItem(`lastChannel:${m[1]}`, m[2]);
+    history.replaceState(null, "", location.pathname + location.search);
+  }
+}
+
 // ---------- API ----------
 async function api(path, opts = {}) {
   const headers = { ...(opts.headers || {}) };
@@ -108,6 +118,7 @@ function clearSession() {
   location.reload();
 }
 async function signOut() {
+  await webPushUnsubscribe().catch(() => {});
   try {
     await api("/api/auth/logout", { method: "POST" }); // revokes the token on the server, not just here
   } catch {
@@ -1661,3 +1672,178 @@ function mcpSnippets(secret) {
 }
 $("copy-mcp-claude").onclick = () => copyText(state.mcpClaude, $("token-status"));
 $("copy-mcp-cursor").onclick = () => copyText(state.mcpCursor, $("token-status"));
+
+
+// ---------- Phone alerts: web push, ntfy and Telegram ----------
+const webPushSupported = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js").catch((err) => console.warn("Service worker", err));
+  // A notification was clicked while the app was open: go to its channel.
+  navigator.serviceWorker.addEventListener("message", (e) => {
+    if (e.data?.type === "open" && typeof e.data.url === "string") {
+      location.hash = new URL(e.data.url, location.origin).hash;
+      openFromHash();
+    }
+  });
+}
+
+/** "#open=<workspace>:<channel>" (from a notification) opens that channel. */
+function openFromHash() {
+  const m = location.hash.match(/open=([\w-]*):([\w-]+)/);
+  if (!m) return false;
+  history.replaceState(null, "", location.pathname + location.search);
+  const [, ws, ch] = m;
+  if (ws) {
+    localStorage.setItem(`lastChannel:${ws}`, ch);
+    if (state.token && ws !== state.workspaceId && state.workspaces?.some?.((w) => w.id === ws)) {
+      attempt(() => switchWorkspace(ws));
+      return true;
+    }
+  }
+  const c = state.channels?.find((x) => x.id === ch);
+  if (c) openChannel(c);
+  return true;
+}
+window.addEventListener("hashchange", openFromHash);
+
+function b64urlToBytes(s) {
+  const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4));
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+async function currentPushSub() {
+  if (!webPushSupported) return null;
+  const reg = await navigator.serviceWorker.ready;
+  return reg.pushManager.getSubscription();
+}
+
+async function webPushSubscribe() {
+  const permission = await Notification.requestPermission();
+  if (permission !== "granted") throw new Error("Notifications are blocked for this site. Allow them in the browser's site settings.");
+  const { publicKey } = await api("/api/push/web/key");
+  const reg = await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64urlToBytes(publicKey) });
+  const j = sub.toJSON();
+  await api("/api/push/web/subscribe", { method: "POST", json: { endpoint: j.endpoint, keys: j.keys } });
+}
+
+async function webPushUnsubscribe() {
+  const sub = await currentPushSub();
+  if (!sub) return;
+  if (state.token) await api("/api/push/web/subscribe", { method: "DELETE", json: { endpoint: sub.endpoint } }).catch(() => {});
+  await sub.unsubscribe();
+}
+
+async function renderWebPush(serverEndpoints) {
+  const btn = $("webpush-toggle");
+  if (!webPushSupported) {
+    btn.disabled = true;
+    $("webpush-status").textContent = /iPhone|iPad/.test(navigator.userAgent)
+      ? "Add TeamChat to the Home Screen and open it from there to turn this on."
+      : "This browser doesn't support web push.";
+    return;
+  }
+  const sub = await currentPushSub();
+  const on = !!sub && serverEndpoints.includes(sub.endpoint);
+  btn.disabled = false;
+  btn.textContent = on ? "Turn off for this browser" : "Turn on for this browser";
+  btn.dataset.on = on ? "1" : "";
+  $("webpush-status").textContent = on ? "On for this browser." : Notification.permission === "denied" ? "Notifications are blocked for this site." : "";
+}
+
+const SEVERITY_TEXT = { warning: "critical and warning", critical: "critical only" };
+async function loadRoutes() {
+  const { routes, webPushEndpoints } = await api("/api/routes");
+  await renderWebPush(webPushEndpoints);
+  $("route-list").replaceChildren(
+    ...(routes.length || webPushEndpoints.length
+      ? [
+          ...(webPushEndpoints.length ? [listItem([span(`Web push: ${webPushEndpoints.length} browser${webPushEndpoints.length > 1 ? "s" : ""}`, "grow")])] : []),
+          ...routes.map((r) =>
+            listItem(
+              [
+                span(r.label, "grow"),
+                span(SEVERITY_TEXT[r.minSeverity], "muted small"),
+                ...(r.lastError ? [span(`Last send failed: ${r.lastError}`, "error small")] : []),
+              ],
+              () =>
+                attempt(async () => {
+                  if (!(await ui.confirm(`Remove ${r.label}?`, "Alerts stop going there.", { submit: "Remove", danger: true }))) return;
+                  await api(`/api/routes/${r.id}`, { method: "DELETE" });
+                  await loadRoutes();
+                }),
+            ),
+          ),
+        ]
+      : [listItem([span("Nothing set up yet. Without one of these, alerts reach you only in the app.", "muted small")])]),
+  );
+}
+
+$("open-phone").onclick = async () => {
+  $("me-menu").classList.add("hidden");
+  $("phone-error").textContent = "";
+  $("phone-test-status").textContent = "";
+  $("phone-dialog").showModal();
+  await attempt(loadRoutes);
+};
+$("phone-close").onclick = () => $("phone-dialog").close();
+
+$("webpush-toggle").onclick = async () => {
+  $("phone-error").textContent = "";
+  try {
+    if ($("webpush-toggle").dataset.on) await webPushUnsubscribe();
+    else await webPushSubscribe();
+  } catch (err) {
+    $("phone-error").textContent = err.message;
+  }
+  await attempt(loadRoutes);
+};
+
+async function addRoute(form, kind) {
+  $("phone-error").textContent = "";
+  const data = Object.fromEntries(new FormData(form));
+  try {
+    await api("/api/routes", { method: "POST", json: { kind, ...data } });
+    form.reset();
+    ui.toast("Added. Send a test alert to check it.", "ok");
+    await loadRoutes();
+  } catch (err) {
+    $("phone-error").textContent = err.message;
+  }
+}
+$("ntfy-form").onsubmit = (e) => {
+  e.preventDefault();
+  addRoute(e.target, "ntfy");
+};
+$("telegram-form").onsubmit = (e) => {
+  e.preventDefault();
+  if (!e.target.chatId.value) {
+    $("phone-error").textContent = "Send your bot a message, then press Find my chat.";
+    return;
+  }
+  addRoute(e.target, "telegram");
+};
+$("telegram-find").onclick = async () => {
+  $("phone-error").textContent = "";
+  try {
+    const { chats } = await api("/api/routes/telegram/chats", { method: "POST", json: { botToken: $("telegram-form").botToken.value } });
+    if (!chats.length) throw new Error("No messages yet. Send your bot any message in Telegram, then try again.");
+    $("telegram-chat").replaceChildren(...chats.map((c) => Object.assign(document.createElement("option"), { value: c.id, textContent: c.name })));
+  } catch (err) {
+    $("phone-error").textContent = err.message;
+  }
+};
+$("phone-test").onclick = async () => {
+  $("phone-test-status").textContent = "Sending…";
+  try {
+    const r = await api("/api/push/test", { method: "POST" });
+    const sent = r.webPush.sent + r.routes.sent;
+    const failed = r.webPush.failed + r.routes.failed;
+    $("phone-test-status").textContent = sent || failed ? `Sent to ${sent}${failed ? `, ${failed} failed` : ""}.` : "Nothing to send to yet.";
+    await loadRoutes();
+  } catch (err) {
+    $("phone-test-status").textContent = err.message;
+  }
+};
