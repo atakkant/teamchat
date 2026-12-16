@@ -1,0 +1,10 @@
+{
+  "title": "checkout-api: TypeError: Cannot read properties of undefined (reading 'id')",
+  "text": "route: POST /checkout\n\nTypeError: Cannot read properties of undefined (reading 'id')\n    at charge (/app/src/payments.js:42:18)\n    at /app/src/routes/checkout.js:17:11",
+  "severity": "critical",
+  "key": "err:example-node-1",
+  "source": "teamchat-snippet",
+  "runtime": "node v22.11.0",
+  "error": { "name": "TypeError", "message": "Cannot read properties of undefined (reading 'id')", "stack": "TypeError: Cannot read properties of undefined (reading 'id')\n    at charge (/app/src/payments.js:42:18)" },
+  "context": { "route": "POST /checkout" }
+}

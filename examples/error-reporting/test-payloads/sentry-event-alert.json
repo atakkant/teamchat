@@ -1,0 +1,130 @@
+{
+  "action": "triggered",
+  "actor": {
+    "id": "sentry",
+    "name": "Sentry",
+    "type": "application"
+  },
+  "data": {
+    "event": {
+      "culprit": "?(<anonymous>)",
+      "datetime": "2019-08-19T21:06:17.677000Z",
+      "event_id": "e4874d664c3540c1a32eab185f12c5ab",
+      "exception": {
+        "values": [
+          {
+            "mechanism": {
+              "data": {
+                "message": "heck is not defined",
+                "mode": "stack",
+                "name": "ReferenceError"
+              },
+              "description": null,
+              "handled": false,
+              "help_link": null,
+              "meta": null,
+              "synthetic": null,
+              "type": "onerror"
+            },
+            "stacktrace": {
+              "frames": [
+                {
+                  "abs_path": "https://static.jsbin.com/js/prod/runner-4.1.7.min.js",
+                  "colno": 10866,
+                  "filename": "/js/prod/runner-4.1.7.min.js",
+                  "function": null,
+                  "in_app": false,
+                  "lineno": 1
+                },
+                {
+                  "abs_path": "https://static.jsbin.com/js/prod/runner-4.1.7.min.js",
+                  "colno": 13924,
+                  "filename": "/js/prod/runner-4.1.7.min.js",
+                  "function": null,
+                  "in_app": false,
+                  "lineno": 1
+                },
+                {
+                  "abs_path": "<anonymous>",
+                  "colno": 5,
+                  "filename": "<anonymous>",
+                  "function": null,
+                  "in_app": false,
+                  "lineno": 3
+                }
+              ]
+            },
+            "type": "ReferenceError",
+            "value": "heck is not defined"
+          }
+        ]
+      },
+      "issue_id": "1117540176",
+      "issue_url": "https://sentry.io/api/0/issues/1117540176/",
+      "level": "error",
+      "message": "",
+      "metadata": {
+        "filename": "<anonymous>",
+        "type": "ReferenceError",
+        "value": "heck is not defined"
+      },
+      "platform": "javascript",
+      "project": 1,
+      "release": null,
+      "tags": [
+        [
+          "browser",
+          "Chrome 75.0.3770"
+        ],
+        [
+          "browser.name",
+          "Chrome"
+        ],
+        [
+          "handled",
+          "no"
+        ],
+        [
+          "level",
+          "error"
+        ],
+        [
+          "mechanism",
+          "onerror"
+        ],
+        [
+          "os",
+          "Mac OS X 10.14.0"
+        ],
+        [
+          "os.name",
+          "Mac OS X"
+        ],
+        [
+          "user",
+          "ip:162.217.75.90"
+        ],
+        [
+          "url",
+          "https://null.jsbin.com/runner"
+        ]
+      ],
+      "title": "ReferenceError: heck is not defined",
+      "url": "https://sentry.io/api/0/projects/test-org/front-end/events/e4874d664c3540c1a32eab185f12c5ab/",
+      "web_url": "https://sentry.io/organizations/test-org/issues/1117540176/events/e4874d664c3540c1a32eab185f12c5ab/"
+    },
+    "triggered_rule": "Very Important Alert!",
+    "issue_alert": {
+      "title": "Very Important Alert!",
+      "settings": [
+        {
+          "name": "channel",
+          "value": "#general"
+        }
+      ]
+    }
+  },
+  "installation": {
+    "uuid": "a8e5d37a-696c-4c54-adb5-b3f28d64c7de"
+  }
+}

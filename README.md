@@ -7,7 +7,7 @@ Android and iOS app.
 ![TeamChat web client](docs/screenshots/web-light.png)
 
 - **Team chat:** workspaces, public and private channels, DMs, file sharing, Markdown, invite-only sign-up and roles.
-- **Alerting:** incoming webhooks (Grafana and Alertmanager work out of the box), uptime monitors, heartbeats for cron jobs and backups, and a small Linux server agent. Critical alerts push to every phone (the app, web push, ntfy or Telegram), repeat until someone taps **Acknowledge**, and close themselves when the problem is resolved.
+- **Alerting:** incoming webhooks (Grafana, Alertmanager and Sentry work out of the box, plus error-reporting snippets for Node, Next.js, browsers and Python), uptime monitors, heartbeats for cron jobs and backups, and a small Linux server agent. Critical alerts push to every phone (the app, web push, ntfy or Telegram), repeat until someone taps **Acknowledge**, and close themselves when the problem is resolved.
 - **AI teammates:** mention `@claude`, `@gemini` or `@llama` in any channel. Replies stream to everyone, with per-person and per-workspace quotas so costs stay bounded.
 - **Self-hosted:** one Cloudflare Worker with D1, R2, Durable Objects and Queues. No servers to run. The mobile app can connect to any TeamChat server.
 
@@ -106,6 +106,14 @@ process.on("uncaughtException", async (err) => {
 ```
 
 **Acknowledge:** critical and warning alerts have an **Acknowledge** button in the app, the web client and on the phone notification itself. Everyone in the channel sees who acknowledged it. A critical alert nobody has acknowledged is pushed again every 5 minutes, up to 12 times. A **RESOLVED** alert from the same source closes it automatically. For webhooks, send the same `key` on the problem and its resolution (`dedup_key`, `fingerprint` and Alertmanager's `groupKey` also work). Without a key, a RESOLVED alert closes every open alert from that webhook.
+
+### App errors: Node, Next.js, browsers, Python and Sentry
+
+[`examples/error-reporting/`](examples/error-reporting) has copy-paste snippets that send uncaught errors to a webhook: Node.js/Express, Next.js (server `onRequestError` and the browser error boundary), any website (`window.onerror` and unhandled rejections) and Python. Each sends a dedup key built from the error itself, so the same error firing again folds into the open incident, and throttles itself. Each has a sample payload to try with `curl`. Browser snippets need their own webhook, since browser code can't keep its URL secret.
+
+**Sentry** webhooks are recognised too (issue alerts, issues, metric alerts, errors, and the legacy WebHooks plugin): the incident gets the error's title, the culprit, top stack frames and a link back, it's keyed by the Sentry issue, and resolving the issue in Sentry resolves it. Setup is in the [examples README](examples/error-reporting/README.md#sentry). Vercel log drains aren't supported yet.
+
+Webhooks also accept JSON sent as `text/plain` when it's an object with a `title` (what `navigator.sendBeacon` sends).
 
 ### Phone alerts without the app: web push, ntfy, Telegram
 

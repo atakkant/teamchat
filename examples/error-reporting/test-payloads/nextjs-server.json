@@ -1,0 +1,10 @@
+{
+  "title": "Next.js render error: Error: Failed to fetch products (500)",
+  "text": "GET /shop\nRoute: /shop (app, render)\nDigest: 2207245541\nError: Failed to fetch products (500)\n    at getProducts (webpack-internal:///(rsc)/./app/shop/page.tsx:12:15)",
+  "severity": "critical",
+  "key": "err:example-next-1",
+  "source": "teamchat-snippet",
+  "runtime": "nextjs nodejs",
+  "error": { "name": "Error", "message": "Failed to fetch products (500)", "digest": "2207245541" },
+  "context": { "path": "/shop", "method": "GET", "routerKind": "App Router", "routePath": "/shop", "routeType": "render" }
+}

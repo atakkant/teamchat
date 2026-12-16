@@ -1,0 +1,13 @@
+{
+  "id": "4170982431",
+  "project": "checkout-api",
+  "project_name": "checkout-api",
+  "project_slug": "checkout-api",
+  "logger": null,
+  "level": "error",
+  "culprit": "app/payments.py in charge",
+  "message": "PaymentError: card declined by gateway",
+  "url": "https://example-org.sentry.io/issues/4170982431/?referrer=webhooks_plugin",
+  "triggering_rules": ["Page on new issues"],
+  "event": { "title": "PaymentError: card declined by gateway", "issue_id": "4170982431", "level": "error" }
+}
