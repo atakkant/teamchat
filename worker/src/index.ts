@@ -13,6 +13,8 @@ import {
   sessionById,
   type SessionUser,
 } from "./sessions";
+import { describeToken, listMonitors } from "./agent-api";
+import { SCOPES, type Scope, TokenError, generateToken, parseScopes, requireToken } from "./tokens";
 import type { Attachment, Env, NotifyJob } from "./types";
 
 export { ChannelRoom } from "./channel";
@@ -191,6 +193,7 @@ const MAX_MONITORS_PER_WORKSPACE = 25;
 const MAX_HEARTBEATS_PER_WORKSPACE = 50;
 const MAX_WORKSPACES_PER_USER = 10;
 const MAX_PUSH_TOKENS_PER_USER = 10;
+const MAX_TOKENS_PER_WORKSPACE = 20;
 const LAST_OWNER = "A workspace needs at least one owner. Make someone else an owner first.";
 
 async function underWorkspaceCap(env: Env, table: "monitors" | "heartbeats", workspaceId: string, max: number, what: string) {
@@ -516,6 +519,9 @@ async function route(req: Request, env: Env): Promise<Response> {
     return new Response(obj.body, { headers });
   }
 
+  // ---------- Endpoints for API tokens (agents and scripts). Sessions can't use these. ----------
+  if (path.startsWith("/api/v1/")) return routeV1(req, env, path, method);
+
   // Everything below requires a signed-in user.
   const me = await requireUser(req, env);
 
@@ -756,6 +762,78 @@ async function route(req: Request, env: Env): Promise<Response> {
     if (!inv) throw new HttpError(404, "Invite not found");
     await requireWorkspace(env, inv.workspace_id, me.sub, "admin");
     await env.DB.prepare(`UPDATE invites SET revoked_at = ? WHERE id = ?`).bind(Date.now(), m[1]).run();
+    return json({ ok: true });
+  }
+
+  // ---------- API tokens (workspace admins) ----------
+  if ((m = path.match(/^\/api\/workspaces\/([^/]+)\/tokens$/))) {
+    const ws = await requireWorkspace(env, m[1], me.sub, "admin");
+    if (method === "GET") {
+      const { results } = await env.DB.prepare(
+        `SELECT t.id, t.name, t.scopes, t.channel_ids AS channelIds, t.created_at AS createdAt, t.last_used AS lastUsed,
+                t.expires_at AS expiresAt, u.name AS createdBy
+         FROM api_tokens t LEFT JOIN users u ON u.id = t.created_by
+         WHERE t.workspace_id = ? AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?)
+         ORDER BY t.created_at DESC`,
+      )
+        .bind(ws.id, Date.now())
+        .all<{ scopes: string; channelIds: string }>();
+      return json({
+        tokens: results.map((t) => ({ ...t, scopes: t.scopes.split(" "), channelIds: JSON.parse(t.channelIds) as string[] })),
+        scopes: SCOPES,
+      });
+    }
+    if (method === "POST") {
+      await limit(env, `token-create:${me.sub}`, 20, 3600_000, "You can create 20 API tokens an hour");
+      const input = await body<{ name?: string; scopes?: unknown; channelIds?: unknown; expiresInDays?: number | null }>(req);
+      const name = (input.name ?? "").trim();
+      if (!/^[\p{L}\p{N} _.\-]{1,40}$/u.test(name)) throw new HttpError(400, "Give the token a name: 1-40 letters, numbers, spaces, . _ -");
+      const scopes = parseScopes(input.scopes);
+      if (!scopes) throw new HttpError(400, `Choose at least one scope: ${SCOPES.join(", ")}`);
+      const days = input.expiresInDays == null ? null : Number(input.expiresInDays);
+      if (days !== null && !(days > 0 && days <= 3650)) throw new HttpError(400, "Expiry is 1 to 3650 days, or none");
+      // A token may only see channels the admin creating it is in (never DMs). By default: their alert channels.
+      const { results: mine } = await env.DB.prepare(
+        `SELECT c.id, c.notify FROM channels c JOIN memberships m ON m.channel_id = c.id AND m.user_id = ?
+         WHERE c.workspace_id = ? AND c.kind != 'dm'`,
+      )
+        .bind(me.sub, ws.id)
+        .all<{ id: string; notify: string }>();
+      let channelIds: string[];
+      if (input.channelIds === undefined) channelIds = mine.filter((c) => c.notify === "all").map((c) => c.id);
+      else {
+        if (!Array.isArray(input.channelIds) || input.channelIds.length > 100) throw new HttpError(400, "channelIds must be a list of channel ids");
+        const allowed = new Set(mine.map((c) => c.id));
+        channelIds = [...new Set(input.channelIds.map(String))];
+        if (channelIds.some((id) => !allowed.has(id))) throw new HttpError(403, "A token can only see channels in this workspace that you're in");
+      }
+      const active = await env.DB.prepare(
+        `SELECT COUNT(*) AS n FROM api_tokens WHERE workspace_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`,
+      )
+        .bind(ws.id, Date.now())
+        .first<{ n: number }>();
+      if ((active?.n ?? 0) >= MAX_TOKENS_PER_WORKSPACE) throw new HttpError(403, `A workspace can have up to ${MAX_TOKENS_PER_WORKSPACE} API tokens`);
+      const id = crypto.randomUUID();
+      const secret = generateToken();
+      const now = Date.now();
+      const expiresAt = days === null ? null : now + Math.round(days * 86400_000);
+      await env.DB.prepare(
+        `INSERT INTO api_tokens (id, workspace_id, name, token_hash, scopes, channel_ids, created_by, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+        .bind(id, ws.id, name, await sha256Hex(secret), scopes.join(" "), JSON.stringify(channelIds), me.sub, now, expiresAt)
+        .run();
+      // Shown once; only the hash is stored.
+      return json({ token: { id, name, scopes, channelIds, createdAt: now, expiresAt }, secret }, 201);
+    }
+  }
+
+  if ((m = path.match(/^\/api\/tokens\/([^/]+)$/)) && method === "DELETE") {
+    const t = await env.DB.prepare(`SELECT workspace_id FROM api_tokens WHERE id = ?`).bind(m[1]).first<{ workspace_id: string }>();
+    if (!t) throw new HttpError(404, "Token not found");
+    await requireWorkspace(env, t.workspace_id, me.sub, "admin");
+    // Every request looks the token up, so this takes effect on the very next call.
+    await env.DB.prepare(`UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`).bind(Date.now(), m[1]).run();
     return json({ ok: true });
   }
 
@@ -1142,6 +1220,21 @@ async function route(req: Request, env: Env): Promise<Response> {
     return json({ ok: true });
   }
 
+  throw new HttpError(404, "Not found");
+}
+
+/** Calls with an API token: a token reaches these and nothing else. */
+async function routeV1(req: Request, env: Env, path: string, method: string): Promise<Response> {
+  const auth = async (scope: Scope | null) => {
+    try {
+      return await requireToken(env, req, scope);
+    } catch (err) {
+      if (err instanceof TokenError) throw new HttpError(err.status, err.message);
+      throw err;
+    }
+  };
+  if (path === "/api/v1/token" && method === "GET") return json(await describeToken(env, await auth(null)));
+  if (path === "/api/v1/monitors" && method === "GET") return json(await listMonitors(env, await auth("monitors:read")));
   throw new HttpError(404, "Not found");
 }
 

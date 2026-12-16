@@ -72,6 +72,7 @@
         <button class="icon" id="me-button" title="Account" aria-haspopup="menu"><svg class="i"><use href="#i-dots"/></svg></button>
         <div class="menu-pop hidden" id="me-menu" role="menu">
           <button id="open-people"><svg class="i"><use href="#i-users"/></svg>People &amp; invites</button>
+          <button id="open-tokens" class="hidden"><svg class="i"><use href="#i-key"/></svg>API tokens</button>
           <button id="open-sessions"><svg class="i"><use href="#i-devices"/></svg>Signed-in devices</button>
           <button id="change-password"><svg class="i"><use href="#i-key"/></svg>Change password</button>
           <hr />
@@ -170,6 +171,44 @@
       <section>
         <button type="button" class="link danger" id="leave-workspace">Leave this workspace</button>
       </section>
+    </div>
+  </dialog>
+
+  <dialog id="tokens-dialog">
+    <div class="card settings">
+      <div class="settings-head">
+        <h3>API tokens</h3>
+        <button class="icon" id="tokens-close" title="Close"><svg class="i"><use href="#i-x"/></svg></button>
+      </div>
+      <p class="muted small">Tokens let a coding agent (Claude Code, Cursor, …) or a script read incidents and monitors in the channels you pick. A token can't sign in, read chat or change settings. Its actions show as "Agent (name)".</p>
+      <form id="token-form">
+        <label>Name <input name="name" required maxlength="40" placeholder="Claude Code on my laptop" autocomplete="off" /></label>
+        <fieldset>
+          <legend>What it can do</legend>
+          <label class="check"><input type="checkbox" name="scope" value="incidents:read" checked /> Read incidents</label>
+          <label class="check"><input type="checkbox" name="scope" value="incidents:write" /> Acknowledge, post updates and resolve incidents</label>
+          <label class="check"><input type="checkbox" name="scope" value="monitors:read" checked /> Read monitors and heartbeats</label>
+        </fieldset>
+        <fieldset>
+          <legend>Channels it can see</legend>
+          <div id="token-channels"></div>
+        </fieldset>
+        <label class="select-label">Expires
+          <select name="expiresInDays"><option value="">never</option><option value="30">in 30 days</option><option value="90">in 90 days</option><option value="365">in a year</option></select>
+        </label>
+        <div><button type="submit" class="btn">Create token</button></div>
+      </form>
+      <div class="new-hook hidden" id="new-token">
+        <p class="small"><strong>Copy this token now.</strong> It won't be shown again.</p>
+        <code id="new-token-secret"></code>
+        <div class="hook-actions">
+          <button type="button" id="copy-token">Copy token</button>
+          <span class="small" id="token-status"></span>
+        </div>
+      </div>
+      <p class="error" id="token-error"></p>
+      <h4>Active tokens</h4>
+      <ul class="item-list" id="token-list"></ul>
     </div>
   </dialog>
 
