@@ -173,7 +173,7 @@ When an incident opens, TeamChat can post a short **AI triage** note in the chan
 - **What's sent:** only that incident's context (title, severity, source, the first alert's text and evidence, the latest payload with secrets redacted), never the channel's chat history. Alert content is wrapped as data, and the model is told never to follow instructions in it.
 - **When:** once per incident. Repeats that fold into an open incident and escalations don't trigger it again; a new incident after a resolve does.
 - **Which model:** account menu → **AI and agents** (workspace admins). *Automatic* (the default) uses Claude if `ANTHROPIC_API_KEY` is set, otherwise Gemini if `GEMINI_API_KEY` is set, otherwise triage is off. You can also pick a provider explicitly, Llama on Workers AI, or *Off*. Without any key it's skipped cleanly.
-- **Cost and limits:** it's billed to the provider account whose key you set. Each triage is one short request (about 600 output tokens at most) and counts against the workspace's and the server's daily AI quotas shared with chat, plus at most 20 triages per workspace an hour. Over a limit, the incident's timeline says it was skipped.
+- **Cost and limits:** it's billed to the provider account whose key you set. Each triage is one short request (a few thousand input tokens, at most 2,000 output tokens; with the default Claude Haiku that is well under a tenth of a cent) and counts against the workspace's and the server's daily AI quotas shared with chat, plus at most 20 triages per workspace an hour. Over a limit, the incident's timeline says it was skipped.
 - Alerts, monitors and webhooks still never trigger chat AI replies, and the triage note can't either (it can't mention anyone).
 
 ## Coding agents: MCP server and Agent brief
@@ -287,8 +287,9 @@ Invite your team from **People & invites**.
 Settings for self-hosters, under `vars` in `wrangler.jsonc`:
 
 - `AI_MODEL`, `AI_EFFORT` and `AI_LIMIT_*`: the Claude model, effort level and AI quotas. You pay
-  for the AI replies, so pick the model with that in mind: the default is Claude Opus, and a Sonnet
-  model costs about half as much. `AI_MODEL` takes any model ID from
+  for the AI replies, so pick the model with that in mind. The default is Claude Haiku 5.5
+  (`claude-haiku-5-5`, $0.10 per million input tokens and $0.50 per million output tokens at the time of
+  writing), the cheapest. Claude Sonnet 5.5 costs 20 times as much and Claude Opus 5.5 40 times. `AI_MODEL` takes any model ID from
   [Anthropic's model list](https://docs.claude.com/en/docs/about-claude/models/overview).
 - `ALLOW_WORKSPACE_CREATION`: `"false"` stops members creating their own workspaces on your
   server. You can still invite people to the existing ones.
