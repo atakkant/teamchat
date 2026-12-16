@@ -149,7 +149,7 @@ Treat a webhook URL like a password: anyone who has it can post to the channel. 
 
 ## API tokens (for coding agents and scripts)
 
-A workspace admin creates tokens on the web under the account menu → **API tokens**. Each token:
+A workspace admin creates tokens on the web under the account menu → **AI and agents**. Each token:
 
 - belongs to one workspace and only sees the **channels picked when it was created** (by default, the admin's alert channels). It never sees DMs, and only channels the admin creating it is in can be picked;
 - has **scopes**: `incidents:read`, `incidents:write` (acknowledge, post updates, resolve) and `monitors:read`;
@@ -166,6 +166,16 @@ curl -H "Authorization: Bearer tca_…" https://YOUR-WORKER/api/v1/monitors   # 
 curl -H "Authorization: Bearer tca_…" https://YOUR-WORKER/api/v1/incidents  # open incidents (incidents:read)
 ```
 
+## AI first response (triage)
+
+When an incident opens, TeamChat can post a short **AI triage** note in the channel: likely cause, confidence, what to check and a suggested next step. It's a first look for whoever is woken up, not a fix: the AI has no tools, can't take any action, and the note says it's AI-generated.
+
+- **What's sent:** only that incident's context (title, severity, source, the first alert's text and evidence, the latest payload with secrets redacted), never the channel's chat history. Alert content is wrapped as data, and the model is told never to follow instructions in it.
+- **When:** once per incident. Repeats that fold into an open incident and escalations don't trigger it again; a new incident after a resolve does.
+- **Which model:** account menu → **AI and agents** (workspace admins). *Automatic* (the default) uses Claude if `ANTHROPIC_API_KEY` is set, otherwise Gemini if `GEMINI_API_KEY` is set, otherwise triage is off. You can also pick a provider explicitly, Llama on Workers AI, or *Off*. Without any key it's skipped cleanly.
+- **Cost and limits:** it's billed to the provider account whose key you set. Each triage is one short request (about 600 output tokens at most) and counts against the workspace's and the server's daily AI quotas shared with chat, plus at most 20 triages per workspace an hour. Over a limit, the incident's timeline says it was skipped.
+- Alerts, monitors and webhooks still never trigger chat AI replies, and the triage note can't either (it can't mention anyone).
+
 ## Coding agents: MCP server and Agent brief
 
 Your coding agent (Claude Code, Cursor, …) can be the **first responder**: it reads the incident and its evidence, investigates your code, explains what's wrong in plain language and **proposes a fix you approve**. It never deploys or changes production; that stays with you.
@@ -181,7 +191,7 @@ Your coding agent (Claude Code, Cursor, …) can be the **first responder**: it 
 | `resolve_incident` | `incidents:write` | Resolves it (the server tells the agent to do this only after you confirm) |
 | `list_monitors` | `monitors:read` | Uptime monitors and heartbeats with their status |
 
-Create a token with the incident scopes (account menu → **API tokens**); the dialog then shows these snippets filled in. **Claude Code**:
+Create a token with the incident scopes (account menu → **AI and agents**); the dialog then shows these snippets filled in. **Claude Code**:
 
 ```bash
 claude mcp add --transport http teamchat https://YOUR-WORKER/mcp --header "Authorization: Bearer tca_…"

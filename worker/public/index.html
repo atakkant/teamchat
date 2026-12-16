@@ -72,7 +72,7 @@
         <button class="icon" id="me-button" title="Account" aria-haspopup="menu"><svg class="i"><use href="#i-dots"/></svg></button>
         <div class="menu-pop hidden" id="me-menu" role="menu">
           <button id="open-people"><svg class="i"><use href="#i-users"/></svg>People &amp; invites</button>
-          <button id="open-tokens" class="hidden"><svg class="i"><use href="#i-key"/></svg>API tokens</button>
+          <button id="open-tokens" class="hidden"><svg class="i"><use href="#i-key"/></svg>AI and agents</button>
           <button id="open-sessions"><svg class="i"><use href="#i-devices"/></svg>Signed-in devices</button>
           <button id="change-password"><svg class="i"><use href="#i-key"/></svg>Change password</button>
           <hr />
@@ -200,9 +200,22 @@
   <dialog id="tokens-dialog">
     <div class="card settings">
       <div class="settings-head">
-        <h3>API tokens</h3>
+        <h3>AI and agents</h3>
         <button class="icon" id="tokens-close" title="Close"><svg class="i"><use href="#i-x"/></svg></button>
       </div>
+      <h4>AI first response</h4>
+      <p class="muted small">When an incident opens, an AI reads the alert (not your chat) and posts a short note: likely cause, confidence, what to check and a next step. It can't take any action. It runs on the server's AI key, so it's billed to that provider account, at most once per incident and 20 times an hour.</p>
+      <label class="select-label">Triage with
+        <select id="triage-provider">
+          <option value="auto">Automatic (Claude, else Gemini, if a key is set)</option>
+          <option value="anthropic">Claude</option>
+          <option value="gemini">Gemini</option>
+          <option value="workers-ai">Llama on Workers AI</option>
+          <option value="off">Off</option>
+        </select>
+      </label>
+      <p class="small" id="triage-status"></p>
+      <h4>API tokens</h4>
       <p class="muted small">Tokens let a coding agent (Claude Code, Cursor, …) or a script read incidents and monitors in the channels you pick. A token can't sign in, read chat or change settings. Its actions show as "Agent (name)".</p>
       <form id="token-form">
         <label>Name <input name="name" required maxlength="40" placeholder="Claude Code on my laptop" autocomplete="off" /></label>

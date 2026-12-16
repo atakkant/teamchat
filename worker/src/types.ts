@@ -2,7 +2,7 @@ export interface Env {
   DB: D1Database;
   FILES: R2Bucket;
   CHANNEL: DurableObjectNamespace;
-  NOTIFY_QUEUE: Queue<NotifyJob>;
+  NOTIFY_QUEUE: Queue<NotifyJob | TriageQueueJob>;
   ASSETS: Fetcher;
   JWT_SECRET: string;
   SETUP_TOKEN?: string; // optional: the code the first account must sign up with
@@ -12,6 +12,7 @@ export interface Env {
   GEMINI_MODEL: string;
   AI?: Ai; // Workers AI binding (optional: @llama says it isn't configured without it)
   WORKERS_AI_MODEL: string;
+  TRIAGE_FAKE_REPLY?: string; // tests only: replaces the triage model call
   AI_MODEL: string;
   AI_EFFORT: string;
   AI_NAME: string;
@@ -60,8 +61,15 @@ export interface ChatMessage {
   createdAt: number;
 }
 
+/** Queued when an incident opens; the consumer runs the AI triage (see triage.ts). */
+export interface TriageQueueJob {
+  kind: "triage";
+  incidentId: string;
+}
+
 /** Sent from a channel Durable Object to the notification queue. */
 export interface NotifyJob {
+  kind?: "notify";
   channelId: string;
   channelName: string;
   channelKind: "public" | "private" | "dm";

@@ -1,4 +1,5 @@
-import type { Env, NotifyJob, Severity } from "./types";
+import { runTriage } from "./triage";
+import type { Env, NotifyJob, Severity, TriageQueueJob } from "./types";
 
 const EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send";
 
@@ -146,8 +147,13 @@ async function sendExpoChunk(env: Env, chunk: ExpoPushMessage[]): Promise<void> 
   }
 }
 
-export async function handleNotifyBatch(batch: MessageBatch<NotifyJob>, env: Env): Promise<void> {
+export async function handleNotifyBatch(batch: MessageBatch<NotifyJob | TriageQueueJob>, env: Env): Promise<void> {
   for (const msg of batch.messages) {
+    if (msg.body.kind === "triage") {
+      await runTriage(env, msg.body.incidentId); // never throws; a failed triage isn't retried
+      msg.ack();
+      continue;
+    }
     const job = msg.body;
     try {
       const userIds = await recipientsFor(env, job);
