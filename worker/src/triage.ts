@@ -21,7 +21,8 @@ export interface TriageJob {
 
 const TRIAGE_PER_HOUR = 20;
 const MAX_INPUT = 12_000; // characters of incident context sent to the model
-const MAX_OUTPUT_TOKENS = 600;
+const MAX_OUTPUT_TOKENS = 600; // the note itself (Gemini and Workers AI)
+const CLAUDE_MAX_TOKENS = 2000; // Claude counts its thinking toward max_tokens; low effort keeps it short
 const MAX_NOTE = 3000;
 
 export type TriageSetting = "auto" | "off" | Provider;
@@ -96,10 +97,12 @@ async function askClaude(env: Env, prompt: string): Promise<string> {
   const client = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY! });
   const res = await client.messages.create({
     model: env.AI_MODEL,
-    max_tokens: MAX_OUTPUT_TOKENS,
+    max_tokens: CLAUDE_MAX_TOKENS,
+    output_config: { effort: "low" },
     system: SYSTEM,
     messages: [{ role: "user", content: prompt }],
   });
+  if (res.stop_reason === "refusal") throw new Error("the model declined");
   return res.content.map((b) => (b.type === "text" ? b.text : "")).join("");
 }
 

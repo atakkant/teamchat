@@ -46,8 +46,8 @@
 
   "vars": {
     // @claude: any model ID from https://docs.claude.com/en/docs/about-claude/models/overview
-    // (a Sonnet model costs about half as much as Opus)
-    "AI_MODEL": "claude-opus-5-5",
+    // The default, Claude Haiku, is the cheapest. Sonnet or Opus give better answers for 20 to 40 times the price.
+    "AI_MODEL": "claude-haiku-5-5",
     "AI_EFFORT": "medium",
     "AI_NAME": "Claude",
     // @gemini: any model id from https://ai.google.dev/gemini-api/docs/models (the alias tracks the newest Flash)
