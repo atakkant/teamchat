@@ -39,6 +39,8 @@ export interface AlertInfo {
   source: string; // webhook, monitor or heartbeat name
   /** Optional dedupe key: a RESOLVED alert with the same key closes the matching open alert. */
   key?: string | null;
+  /** The incident this alert opened, repeated or resolved (critical/warning alerts and their RESOLVED). */
+  incidentId?: string | null;
 }
 
 export interface AckInfo {
@@ -79,6 +81,7 @@ export type ServerFrame =
   | { type: "typing"; userId: string; userName: string }
   | { type: "presence"; online: { userId: string; userName: string }[] }
   | { type: "ack"; id: string; ack: AckInfo }
+  | { type: "incident"; incident: unknown }
   | { type: "error"; error: string };
 
 /** Frames sent from clients to the server. */

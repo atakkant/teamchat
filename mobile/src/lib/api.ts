@@ -51,6 +51,22 @@ export interface AlertInfo {
   title: string;
   source: string;
   key?: string | null;
+  incidentId?: string | null;
+}
+
+export type IncidentStatus = "open" | "acknowledged" | "resolved";
+
+export interface IncidentSummary {
+  id: string;
+  channelId: string;
+  title: string;
+  severity: "critical" | "warning";
+  status: IncidentStatus;
+  alertCount: number;
+  messageId: string | null;
+  openedAt: number;
+  acknowledgedBy: string | null;
+  resolvedBy: string | null;
 }
 
 export interface AckInfo {
@@ -85,6 +101,7 @@ export type ServerFrame =
   | { type: "typing"; userId: string; userName: string }
   | { type: "presence"; online: { userId: string; userName: string }[] }
   | { type: "ack"; id: string; ack: AckInfo }
+  | { type: "incident"; incident: IncidentSummary }
   | { type: "error"; error: string };
 
 export class ApiError extends Error {

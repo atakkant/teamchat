@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { mentionedAgents, streamAIReply, type AIAgent } from "./ai";
+import { incidentAcknowledged } from "./incidents";
 import { takeAIQuota } from "./limits";
 import type { AckInfo, AlertInfo, Attachment, ChatMessage, ClientFrame, Env, NotifyJob, ServerFrame } from "./types";
 
@@ -145,6 +146,12 @@ export class ChannelRoom extends DurableObject<Env> {
         }
       }
       this.broadcastPresence();
+      return Response.json({ ok: true });
+    }
+
+    if (url.pathname === "/incident" && req.method === "POST") {
+      // Called by the Worker when an incident changes (repeat, ack, resolve), so open cards update.
+      this.broadcast({ type: "incident", incident: await req.json() });
       return Response.json({ ok: true });
     }
 
@@ -351,10 +358,10 @@ export class ChannelRoom extends DurableObject<Env> {
     try {
       if (alert.severity === "critical") {
         await this.env.DB.prepare(
-          `INSERT INTO pending_alerts (message_id, channel_id, source_id, alert_key, title, text, source_name, created_at, last_notified)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO pending_alerts (message_id, channel_id, source_id, alert_key, title, text, source_name, created_at, last_notified, incident_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-          .bind(msg.id, msg.channelId, sourceId, alert.key ?? null, alert.title, msg.text.slice(0, 500), alert.source, msg.createdAt, msg.createdAt)
+          .bind(msg.id, msg.channelId, sourceId, alert.key ?? null, alert.title, msg.text.slice(0, 500), alert.source, msg.createdAt, msg.createdAt, alert.incidentId ?? null)
           .run();
       } else if (alert.severity === "resolved") {
         const open = alert.key
@@ -400,6 +407,7 @@ export class ChannelRoom extends DurableObject<Env> {
     await this.env.DB.prepare(`UPDATE pending_alerts SET acked_by = ?, acked_at = ? WHERE message_id = ? AND acked_at IS NULL`)
       .bind(ack.by, ack.at, messageId)
       .run();
+    if (alert.incidentId) await incidentAcknowledged(this.env, alert.incidentId, userName).catch((err) => console.error(err));
     return { ack, alreadyAcked: false };
   }
 

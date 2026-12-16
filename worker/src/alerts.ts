@@ -1,3 +1,4 @@
+import { type AlertContext, handleAlert } from "./incidents";
 import type { AlertInfo, Env, Severity } from "./types";
 
 // ---------- Tokens ----------
@@ -96,38 +97,19 @@ export function parseAlertPayload(contentType: string, raw: string): ParsedAlert
 
 // ---------- Posting into a channel ----------
 
-interface ChannelRow {
-  id: string;
-  name: string;
-  kind: string;
-  workspace_id: string | null;
-}
-
-/** Posts an alert message into a channel through its Durable Object (so it's stored, broadcast and pushed). */
+/**
+ * Posts an alert from a webhook, monitor or heartbeat. Critical and warning alerts open an incident
+ * (or fold into the open one); see incidents.ts.
+ */
 export async function postAlert(
   env: Env,
   channelId: string,
   bot: { id: string; name: string },
   alert: AlertInfo,
   text: string,
+  ctx: AlertContext = {},
 ): Promise<boolean> {
-  const ch = await env.DB.prepare(`SELECT id, name, kind, workspace_id FROM channels WHERE id = ?`).bind(channelId).first<ChannelRow>();
-  if (!ch) return false;
-  const stub = env.CHANNEL.get(env.CHANNEL.idFromName(ch.id));
-  const res = await stub.fetch("https://channel/post", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-User-Id": `bot:${bot.id}`,
-      "X-User-Name": bot.name,
-      "X-Channel-Id": ch.id,
-      "X-Channel-Name": ch.name,
-      "X-Channel-Kind": ch.kind,
-      "X-Workspace-Id": ch.workspace_id ?? "default",
-    },
-    body: JSON.stringify({ text, alert }),
-  });
-  return res.ok;
+  return handleAlert(env, channelId, bot, alert, text, ctx);
 }
 
 // ---------- Uptime monitors ----------
@@ -155,7 +137,14 @@ export interface CheckResult {
   ok: boolean;
   error: string | null;
   latency: number;
+  /** Evidence for incidents: the HTTP status, where the redirects ended, the keyword result and the start of a failing body. */
+  statusCode?: number;
+  finalUrl?: string;
+  keywordFound?: boolean | null;
+  snippet?: string;
 }
+
+const SNIPPET_CHARS = 500;
 
 const MAX_REDIRECTS = 3;
 const MAX_BODY_BYTES = 1024 * 1024; // keyword checks read at most 1 MB of the page
@@ -227,17 +216,20 @@ export async function checkUrl(url: string, keyword: string | null, ownHost?: st
       target = new URL(location, target);
     }
     const latency = Date.now() - started;
+    const base = { latency, statusCode: res.status, finalUrl: target.toString() };
     if (res.status >= 400) {
-      await res.body?.cancel();
-      return { ok: false, error: `HTTP ${res.status} ${res.statusText}`.trim(), latency };
+      const snippet = (await readCapped(res).catch(() => "")).slice(0, SNIPPET_CHARS);
+      return { ok: false, error: `HTTP ${res.status} ${res.statusText}`.trim(), ...base, keywordFound: null, snippet };
     }
     if (keyword) {
       const body = await readCapped(res);
-      if (!body.includes(keyword)) return { ok: false, error: `Response doesn't contain "${keyword}"`, latency };
-    } else {
-      await res.body?.cancel();
+      if (!body.includes(keyword)) {
+        return { ok: false, error: `Response doesn't contain "${keyword}"`, ...base, keywordFound: false, snippet: body.slice(0, SNIPPET_CHARS) };
+      }
+      return { ok: true, error: null, ...base, keywordFound: true };
     }
-    return { ok: true, error: null, latency };
+    await res.body?.cancel();
+    return { ok: true, error: null, ...base, keywordFound: null };
   } catch (err) {
     const latency = Date.now() - started;
     const e = err as Error;
@@ -303,6 +295,20 @@ export async function runMonitors(env: Env, check = checkUrl): Promise<void> {
           { id: `monitor:${m.id}`, name: "Uptime monitor" },
           { severity: "critical", title: `${m.name} is DOWN`, source: m.name },
           `${m.url}\n${r.error} (failed ${failCount} checks in a row)`,
+          {
+            evidence: {
+              monitor: m.name,
+              url: m.url,
+              finalUrl: r.finalUrl ?? null,
+              statusCode: r.statusCode ?? null,
+              error: r.error,
+              latencyMs: r.latency,
+              keyword: m.keyword,
+              keywordFound: r.keywordFound ?? null,
+              responseSnippet: r.snippet ?? null,
+              failedChecksInARow: failCount,
+            },
+          },
         );
       }
 

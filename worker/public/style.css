@@ -363,3 +363,20 @@ dialog .card.settings { width: min(680px, calc(100vw - 32px)); }
 #token-form fieldset { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px 10px; margin: 0; display: flex; flex-direction: column; gap: 6px; }
 #token-form legend { font-size: 13px; color: var(--muted); padding: 0 4px; }
 #token-channels { display: flex; flex-direction: column; gap: 6px; max-height: 160px; overflow-y: auto; }
+
+/* Incident cards and timeline */
+.incident-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); }
+.incident-status { font-size: 12px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: var(--hover); }
+.incident-status.st-open { background: color-mix(in srgb, var(--sev-critical) 15%, transparent); color: var(--sev-critical); }
+.incident-status.st-acknowledged { background: color-mix(in srgb, #d97706 18%, transparent); color: #b45309; }
+.incident-status.st-resolved { background: color-mix(in srgb, #16a34a 16%, transparent); color: #15803d; }
+.incident-bar .link { padding: 0; }
+#incident-dialog .card { max-width: 720px; }
+.timeline { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; max-height: 65vh; overflow-y: auto; }
+.timeline li { border-left: 3px solid var(--border); padding: 2px 0 2px 12px; }
+.timeline li.ev-alert, .timeline li.ev-escalated { border-left-color: var(--sev-critical); }
+.timeline li.ev-resolve { border-left-color: #16a34a; }
+.timeline li.ev-triage { border-left-color: #6b4fbb; }
+.ev-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.ev-text { white-space: pre-wrap; margin-top: 2px; }
+.ev-data { font-size: 12px; background: var(--hover); padding: 8px; border-radius: 6px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; margin: 6px 0 0; }
