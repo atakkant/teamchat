@@ -5,6 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>TeamChat</title>
   <link rel="stylesheet" href="/style.css" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <meta name="theme-color" content="#0f766e" />
 </head>
 <body>
   <!-- Icons (stroke icons, drawn with currentColor) -->
@@ -22,6 +25,7 @@
     <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M14 9l2 2"/></symbol>
     <symbol id="i-logout" viewBox="0 0 24 24"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 16l-4-4 4-4M6 12h10"/></symbol>
     <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-11.8 7L4 20l1.1-4.6A8 8 0 1 1 21 12z"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4z"/><path d="M10 20a2 2 0 0 0 4 0"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
   </svg>
 
@@ -72,6 +76,7 @@
         <button class="icon" id="me-button" title="Account" aria-haspopup="menu"><svg class="i"><use href="#i-dots"/></svg></button>
         <div class="menu-pop hidden" id="me-menu" role="menu">
           <button id="open-people"><svg class="i"><use href="#i-users"/></svg>People &amp; invites</button>
+          <button id="open-phone"><svg class="i"><use href="#i-bell"/></svg>Phone alerts</button>
           <button id="open-tokens" class="hidden"><svg class="i"><use href="#i-key"/></svg>AI and agents</button>
           <button id="open-sessions"><svg class="i"><use href="#i-devices"/></svg>Signed-in devices</button>
           <button id="change-password"><svg class="i"><use href="#i-key"/></svg>Change password</button>
@@ -194,6 +199,56 @@
       <p class="muted small">Paste this into Claude Code, Cursor or another coding agent, in your app's repository. It asks the agent to investigate and propose a fix for you to review, and not to deploy anything.</p>
       <textarea id="brief-text" readonly rows="16"></textarea>
       <div class="hook-actions"><button type="button" class="btn" id="copy-brief">Copy brief</button> <span class="small" id="brief-status"></span></div>
+    </div>
+  </dialog>
+
+  <dialog id="phone-dialog">
+    <div class="card settings">
+      <div class="settings-head">
+        <h3>Phone alerts</h3>
+        <button class="icon" id="phone-close" title="Close"><svg class="i"><use href="#i-x"/></svg></button>
+      </div>
+      <p class="muted small">Get woken up by critical alerts without installing the app. Use any of these, or all of them; reminders for unacknowledged critical alerts go to each one.</p>
+
+      <h4>This browser (web push)</h4>
+      <p class="muted small" id="webpush-help">Notifications reach this device even when TeamChat is closed, with an <strong>Acknowledge</strong> button on alerts. On an iPhone or iPad, first add TeamChat to the Home Screen (Share → Add to Home Screen) and open it from there.</p>
+      <div class="hook-actions">
+        <button type="button" class="btn" id="webpush-toggle">Turn on for this browser</button>
+        <span class="small" id="webpush-status"></span>
+      </div>
+
+      <h4>ntfy</h4>
+      <p class="muted small">Install the <a href="https://ntfy.sh" target="_blank" rel="noopener">ntfy</a> app, subscribe to a topic name that's hard to guess, and enter it here. Critical alerts use ntfy's highest priority. A self-hosted ntfy server works too.</p>
+      <form id="ntfy-form" class="route-form">
+        <label>Topic <input name="topic" required maxlength="64" pattern="[A-Za-z0-9_\-]+" placeholder="teamchat-k3v9q2x7" autocomplete="off" /></label>
+        <label>Server <input name="server" placeholder="https://ntfy.sh" autocomplete="off" /></label>
+        <label>Access token (optional) <input name="token" type="password" autocomplete="off" /></label>
+        <label class="select-label">Send
+          <select name="minSeverity"><option value="warning">critical and warning alerts</option><option value="critical">critical alerts only</option></select>
+        </label>
+        <div><button type="submit" class="btn">Add ntfy</button></div>
+      </form>
+
+      <h4>Telegram</h4>
+      <p class="muted small">Message <a href="https://t.me/BotFather" target="_blank" rel="noopener">@BotFather</a> on Telegram, send <code>/newbot</code> and copy the token it gives you. Then send any message to your new bot and press <strong>Find my chat</strong>.</p>
+      <form id="telegram-form" class="route-form">
+        <label>Bot token <input name="botToken" type="password" required autocomplete="off" placeholder="123456789:AA…" /></label>
+        <label class="select-label">Chat
+          <select name="chatId" id="telegram-chat"><option value="">press Find my chat</option></select>
+        </label>
+        <label class="select-label">Send
+          <select name="minSeverity"><option value="warning">critical and warning alerts</option><option value="critical">critical alerts only</option></select>
+        </label>
+        <div><button type="button" id="telegram-find">Find my chat</button> <button type="submit" class="btn">Add Telegram</button></div>
+      </form>
+
+      <p class="error" id="phone-error"></p>
+      <h4>Your routes</h4>
+      <ul class="item-list" id="route-list"></ul>
+      <div class="hook-actions">
+        <button type="button" id="phone-test">Send a test alert</button>
+        <span class="small" id="phone-test-status"></span>
+      </div>
     </div>
   </dialog>
 

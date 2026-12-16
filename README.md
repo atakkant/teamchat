@@ -7,7 +7,7 @@ Android and iOS app.
 ![TeamChat web client](docs/screenshots/web-light.png)
 
 - **Team chat:** workspaces, public and private channels, DMs, file sharing, Markdown, invite-only sign-up and roles.
-- **Alerting:** incoming webhooks (Grafana and Alertmanager work out of the box), uptime monitors, heartbeats for cron jobs and backups, and a small Linux server agent. Critical alerts push to every phone, repeat until someone taps **Acknowledge**, and close themselves when the problem is resolved.
+- **Alerting:** incoming webhooks (Grafana and Alertmanager work out of the box), uptime monitors, heartbeats for cron jobs and backups, and a small Linux server agent. Critical alerts push to every phone (the app, web push, ntfy or Telegram), repeat until someone taps **Acknowledge**, and close themselves when the problem is resolved.
 - **AI teammates:** mention `@claude`, `@gemini` or `@llama` in any channel. Replies stream to everyone, with per-person and per-workspace quotas so costs stay bounded.
 - **Self-hosted:** one Cloudflare Worker with D1, R2, Durable Objects and Queues. No servers to run. The mobile app can connect to any TeamChat server.
 
@@ -106,6 +106,16 @@ process.on("uncaughtException", async (err) => {
 ```
 
 **Acknowledge:** critical and warning alerts have an **Acknowledge** button in the app, the web client and on the phone notification itself. Everyone in the channel sees who acknowledged it. A critical alert nobody has acknowledged is pushed again every 5 minutes, up to 12 times. A **RESOLVED** alert from the same source closes it automatically. For webhooks, send the same `key` on the problem and its resolution (`dedup_key`, `fingerprint` and Alertmanager's `groupKey` also work). Without a key, a RESOLVED alert closes every open alert from that webhook.
+
+### Phone alerts without the app: web push, ntfy, Telegram
+
+Each person chooses how they're woken up, under the account menu → **Phone alerts** (web). Any combination works, alongside the Android/iOS app's pushes. Reminders for an unacknowledged critical alert go to every one of them.
+
+- **Web push.** **Turn on for this browser** subscribes the browser (Chrome, Edge, Firefox, Safari) to push notifications, which arrive even when TeamChat is closed. Alerts have an **Acknowledge** button on the notification; clicking the notification opens the channel. On Android, open TeamChat in Chrome and use **Install app** / **Add to Home screen** for an app-like icon. On iPhone and iPad (iOS 16.4 or later), add TeamChat to the Home Screen first (Share → Add to Home Screen) and turn it on from there: Safari only allows web push for installed web apps. The server makes its own VAPID keys the first time they're needed and keeps them in D1; there's nothing to configure. Optionally set `VAPID_SUBJECT` (a `mailto:` or `https:` contact for push services).
+- **ntfy.** Install the [ntfy](https://ntfy.sh) app, subscribe to a hard-to-guess topic, and add it (ntfy.sh, or your own ntfy server with an optional access token). Critical alerts use priority 5 (max), warnings priority 4, and alerts carry an **Acknowledge** action that acknowledges straight from the notification.
+- **Telegram.** Create a bot with [@BotFather](https://t.me/BotFather) (`/newbot`), paste its token, send the bot any message and press **Find my chat**. Alerts arrive as messages with an **Acknowledge** button, which opens a page with one button (so link previews can't acknowledge anything).
+
+Each route sends either *critical and warning alerts* (with their RESOLVED) or *critical alerts only*; chat messages and info alerts don't go to routes. **Send a test alert** checks everything you've set up. Topic names, tokens and chat ids are encrypted in D1 (AES-GCM, with a key derived from `JWT_SECRET`) and never shown again; changing `JWT_SECRET` means adding routes again. Acknowledge links are signed, name the alert and the person, expire after a day, and still require that person to be in the channel. ntfy servers must be public `https` URLs, and web push only goes to real browser push services. Links in notifications use the URL you opened TeamChat on when setting them up, or `PUBLIC_URL` if you set it.
 
 ### Server agent (Linux)
 
@@ -325,7 +335,6 @@ Push notifications don't work in Expo Go on Android. Tapping a notification open
 
 - **Unread counts and badges.** Track a last-read message per user in D1. Today each client only has a socket for the channel it has open.
 - **Threads and reactions.** Add a `parent_id` column and a `reaction` frame type.
-- **Web push for browsers.** The web client shows desktop notifications only while its tab is open. Real web push needs VAPID keys and a service worker.
 - **AI over documents.** Extract text from uploads in a queue job, embed it into Vectorize and give Claude a search tool.
 - **Search.** Use D1 FTS5, or index messages from the Durable Objects.
 - **Per-channel roles.** Roles are per workspace; a channel can't yet have its own admins.

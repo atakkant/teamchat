@@ -385,3 +385,9 @@ dialog .card.settings { width: min(680px, calc(100vw - 32px)); }
 #brief-text { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; border: 1px solid var(--border); border-radius: 8px; padding: 10px; background: var(--hover); color: var(--text); resize: vertical; box-sizing: border-box; }
 pre.snippet { font-size: 12px; background: var(--hover); padding: 8px; border-radius: 6px; overflow-x: auto; margin: 0; }
 #new-token code { word-break: break-all; }
+
+/* Phone alerts dialog */
+.route-form { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
+.route-form label { display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
+.item-list li .error.small { flex-basis: 100%; margin: 0; }
+.route-form .select-label { align-items: flex-start; }

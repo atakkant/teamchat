@@ -13,6 +13,10 @@ export interface Env {
   AI?: Ai; // Workers AI binding (optional: @llama says it isn't configured without it)
   WORKERS_AI_MODEL: string;
   TRIAGE_FAKE_REPLY?: string; // tests only: replaces the triage model call
+  VAPID_SUBJECT?: string; // contact for push services (mailto: or https: URL)
+  PUBLIC_URL?: string; // this server's URL, for links in ntfy/Telegram/web push (else remembered from requests)
+  TELEGRAM_API_BASE?: string; // tests only (default https://api.telegram.org)
+  PUSH_TEST_ORIGIN?: string; // tests only: an extra allowed web push / ntfy origin
   AI_MODEL: string;
   AI_EFFORT: string;
   AI_NAME: string;

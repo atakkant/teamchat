@@ -1,3 +1,4 @@
+import { deliverPhone } from "./phone";
 import { runTriage } from "./triage";
 import type { Env, NotifyJob, Severity, TriageQueueJob } from "./types";
 
@@ -192,6 +193,9 @@ export async function handleNotifyBatch(batch: MessageBatch<NotifyJob | TriageQu
         };
       }
 
+      // Browsers (web push) and ntfy/Telegram routes: only on the first attempt, so a retried Expo
+      // push doesn't send these twice.
+      if (msg.attempts <= 1) await deliverPhone(env, job, userIds, push);
       await sendExpoPushes(env, tokens.map((t) => ({ to: t.token, ...push })));
       msg.ack();
     } catch (err) {
