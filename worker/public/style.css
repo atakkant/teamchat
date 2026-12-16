@@ -357,3 +357,9 @@ dialog .card.settings { width: min(680px, calc(100vw - 32px)); }
   .composer { margin: 0 10px 8px; }
   .composer-hint { display: none; }
 }
+
+/* API tokens dialog */
+#token-form { display: flex; flex-direction: column; gap: 10px; }
+#token-form fieldset { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px 10px; margin: 0; display: flex; flex-direction: column; gap: 6px; }
+#token-form legend { font-size: 13px; color: var(--muted); padding: 0 4px; }
+#token-channels { display: flex; flex-direction: column; gap: 6px; max-height: 160px; overflow-y: auto; }

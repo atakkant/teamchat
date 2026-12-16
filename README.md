@@ -130,10 +130,28 @@ Treat a webhook URL like a password: anyone who has it can post to the channel. 
   | Chat, create channels, acknowledge alerts | ✓ | ✓ | ✓ |
   | See monitors, heartbeats, webhooks | ✓ | ✓ | ✓ |
   | Change alert settings; add or delete monitors, heartbeats, webhooks; send test alerts | | ✓ | ✓ |
-  | Invite members, remove members | | ✓ | ✓ |
+  | Invite members, remove members; create and revoke API tokens | | ✓ | ✓ |
   | Invite admins, change roles, remove admins and owners | | | ✓ |
 
   A workspace always keeps at least one owner. Removing someone takes effect immediately: their channel memberships are deleted and their open connections are closed. If they're in no workspace any more, all their sessions are signed out.
+
+## API tokens (for coding agents and scripts)
+
+A workspace admin creates tokens on the web under the account menu → **API tokens**. Each token:
+
+- belongs to one workspace and only sees the **channels picked when it was created** (by default, the admin's alert channels). It never sees DMs, and only channels the admin creating it is in can be picked;
+- has **scopes**: `incidents:read`, `incidents:write` (acknowledge, post updates, resolve) and `monitors:read`;
+- is shown **once** (it starts with `tca_`); only its SHA-256 hash is stored, along with who created it, when it was last used and an optional expiry;
+- works only on the token endpoints (`/api/v1/…`, and the MCP server). It can't sign in, read chat, open WebSockets or change settings, and a person's session can't call the token endpoints either;
+- is limited to 60 requests a minute;
+- stops working on its next request when it's revoked, when it expires, or when the admin who created it stops being an admin of that workspace.
+
+Its actions show in channels as **Agent (token name)**. A workspace can have up to 20 active tokens.
+
+```bash
+curl -H "Authorization: Bearer tca_…" https://YOUR-WORKER/api/v1/token      # what this token can see
+curl -H "Authorization: Bearer tca_…" https://YOUR-WORKER/api/v1/monitors   # monitors and heartbeats (monitors:read)
+```
 
 ## Sessions and sign-in
 

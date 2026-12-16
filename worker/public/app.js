@@ -365,6 +365,7 @@ async function loadChannels() {
   state.channels = channels;
   state.role = workspace.role;
   $("me-role").textContent = workspace.role;
+  $("open-tokens").classList.toggle("hidden", !(workspace.role === "owner" || workspace.role === "admin"));
   const render = (el, items, onClick, prefix, extra) => {
     el.replaceChildren(
       ...items.map((c) => {
@@ -1411,3 +1412,97 @@ async function start() {
   await switchWorkspace(state.workspaceId);
 }
 start();
+
+// ---------- API tokens (admins) ----------
+const SCOPE_LABEL = { "incidents:read": "read incidents", "incidents:write": "act on incidents", "monitors:read": "read monitors" };
+
+function timeAgo(t) {
+  if (!t) return "never used";
+  const m = Math.round((Date.now() - t) / 60000);
+  if (m < 2) return "used just now";
+  if (m < 90) return `used ${m} min ago`;
+  const h = Math.round(m / 60);
+  return h < 36 ? `used ${h} h ago` : `used ${new Date(t).toLocaleDateString()}`;
+}
+
+async function loadTokens() {
+  const { tokens } = await api(`/api/workspaces/${state.workspaceId}/tokens`);
+  const names = new Map(state.channels.map((c) => [c.id, c.name]));
+  $("token-list").replaceChildren(
+    ...(tokens.length
+      ? tokens.map((t) => {
+          const li = listItem(
+            [
+              span(t.name, "grow"),
+              span(
+                [
+                  t.scopes.map((s) => SCOPE_LABEL[s] ?? s).join(", "),
+                  t.channelIds.length ? t.channelIds.map((id) => `#${names.get(id) ?? "hidden channel"}`).join(" ") : "no channels",
+                  timeAgo(t.lastUsed),
+                  t.expiresAt ? `expires ${new Date(t.expiresAt).toLocaleDateString()}` : "no expiry",
+                  `by ${t.createdBy ?? "?"}`,
+                ].join(" · "),
+                "muted small",
+              ),
+            ],
+            async () => {
+              if (!(await ui.confirm(`Revoke "${t.name}"?`, "Anything using it stops working right away.", { submit: "Revoke", danger: true }))) return;
+              await attempt(async () => {
+                await api(`/api/tokens/${t.id}`, { method: "DELETE" });
+                await loadTokens();
+              });
+            },
+          );
+          li.querySelector(":scope > button").textContent = "Revoke";
+          return li;
+        })
+      : [listItem([span("No API tokens yet", "muted small")])]),
+  );
+}
+
+$("open-tokens").onclick = async () => {
+  $("me-menu").classList.add("hidden");
+  $("new-token").classList.add("hidden");
+  $("token-error").textContent = "";
+  $("token-form").reset();
+  const channels = state.channels.filter((c) => c.kind !== "dm");
+  $("token-channels").replaceChildren(
+    ...(channels.length
+      ? channels.map((c) => {
+          const label = el("label", "check");
+          const box = document.createElement("input");
+          box.type = "checkbox";
+          box.name = "channel";
+          box.value = c.id;
+          box.defaultChecked = box.checked = c.notify === "all"; // alert channels by default
+          label.append(box, ` ${c.notify === "all" ? "🔔" : c.kind === "private" ? "🔒" : "#"} ${c.name}`);
+          return label;
+        })
+      : [span("You're not in any channels yet.", "muted small")]),
+  );
+  $("tokens-dialog").showModal();
+  await attempt(loadTokens);
+};
+$("tokens-close").onclick = () => $("tokens-dialog").close();
+$("copy-token").onclick = () => copyText(state.newTokenSecret, $("token-status"));
+
+$("token-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  $("token-error").textContent = "";
+  try {
+    const days = f.get("expiresInDays");
+    const { secret } = await api(`/api/workspaces/${state.workspaceId}/tokens`, {
+      method: "POST",
+      json: { name: f.get("name"), scopes: f.getAll("scope"), channelIds: f.getAll("channel"), expiresInDays: days ? Number(days) : null },
+    });
+    state.newTokenSecret = secret;
+    $("new-token-secret").textContent = secret;
+    $("token-status").textContent = "";
+    $("new-token").classList.remove("hidden");
+    e.target.reset();
+    await loadTokens();
+  } catch (err) {
+    $("token-error").textContent = err.message;
+  }
+};
