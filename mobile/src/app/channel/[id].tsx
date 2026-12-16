@@ -12,6 +12,7 @@ import {
   Linking,
   Platform,
   Pressable,
+  Share,
   StyleSheet,
   Text,
   TextInput,
@@ -379,11 +380,23 @@ function IncidentBar({ incident, t, token }: { incident: IncidentSummary; t: The
         },
       },
     ]);
+  // A ready-to-paste prompt for a coding agent; the share sheet lets you copy it or send it to your laptop.
+  const brief = async () => {
+    try {
+      const r = await api<{ brief: string }>(`/api/incidents/${encodeURIComponent(incident.id)}/brief`, token);
+      await Share.share({ message: r.brief, title: `Agent brief: ${incident.title}` });
+    } catch (err) {
+      Alert.alert("Couldn't get the brief", err instanceof Error ? err.message : String(err));
+    }
+  };
   return (
     <View style={[styles.incidentBar, { borderColor: t.border }]}>
       <Text style={{ color, fontWeight: "700", fontSize: 13 }}>{INCIDENT_STATUS[incident.status] ?? incident.status}</Text>
       {incident.alertCount > 1 && <Text style={{ color: t.muted, fontSize: 13 }}>{incident.alertCount} alerts</Text>}
       <View style={{ flex: 1 }} />
+      <Pressable onPress={brief} hitSlop={8} style={({ pressed }) => ({ opacity: pressed ? 0.5 : 1 })}>
+        <Text style={{ color: t.accent, fontWeight: "600", fontSize: 13 }}>Agent brief</Text>
+      </Pressable>
       {incident.status !== "resolved" && (
         <Pressable onPress={resolve} disabled={busy} hitSlop={8} style={({ pressed }) => ({ opacity: pressed || busy ? 0.5 : 1 })}>
           <Text style={{ color: t.accent, fontWeight: "600", fontSize: 13 }}>{busy ? "Resolving…" : "Resolve"}</Text>

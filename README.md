@@ -154,7 +154,7 @@ A workspace admin creates tokens on the web under the account menu → **API tok
 - belongs to one workspace and only sees the **channels picked when it was created** (by default, the admin's alert channels). It never sees DMs, and only channels the admin creating it is in can be picked;
 - has **scopes**: `incidents:read`, `incidents:write` (acknowledge, post updates, resolve) and `monitors:read`;
 - is shown **once** (it starts with `tca_`); only its SHA-256 hash is stored, along with who created it, when it was last used and an optional expiry;
-- works only on the token endpoints (`/api/v1/…`, and the MCP server). It can't sign in, read chat, open WebSockets or change settings, and a person's session can't call the token endpoints either;
+- works only on the token endpoints (`/api/v1/…` and the [MCP server](#coding-agents-mcp-server-and-agent-brief)). It can't sign in, read chat, open WebSockets or change settings, and a person's session can't call the token endpoints either;
 - is limited to 60 requests a minute;
 - stops working on its next request when it's revoked, when it expires, or when the admin who created it stops being an admin of that workspace.
 
@@ -165,6 +165,46 @@ curl -H "Authorization: Bearer tca_…" https://YOUR-WORKER/api/v1/token      # 
 curl -H "Authorization: Bearer tca_…" https://YOUR-WORKER/api/v1/monitors   # monitors and heartbeats (monitors:read)
 curl -H "Authorization: Bearer tca_…" https://YOUR-WORKER/api/v1/incidents  # open incidents (incidents:read)
 ```
+
+## Coding agents: MCP server and Agent brief
+
+Your coding agent (Claude Code, Cursor, …) can be the **first responder**: it reads the incident and its evidence, investigates your code, explains what's wrong in plain language and **proposes a fix you approve**. It never deploys or changes production; that stays with you.
+
+**MCP server.** The Worker serves a remote [MCP](https://modelcontextprotocol.io) endpoint at `https://YOUR-WORKER/mcp` (Streamable HTTP, stateless, JSON responses), authenticated with an [API token](#api-tokens-for-coding-agents-and-scripts). It speaks protocol revision `2026-07-28` (with `server/discover`) and the earlier `2025-03-26` to `2025-11-25` revisions (with `initialize`). Tools, shown only when the token has the scope:
+
+| Tool | Scope | What it does |
+|---|---|---|
+| `list_open_incidents` | `incidents:read` | Open and acknowledged incidents (optionally resolved ones too) |
+| `get_incident` | `incidents:read` | One incident with its timeline and evidence, secrets redacted |
+| `acknowledge_incident` | `incidents:write` | "I'm on it": stops the reminder pushes |
+| `post_incident_update` | `incidents:write` | Posts findings to the channel (pushed to phones) and the timeline |
+| `resolve_incident` | `incidents:write` | Resolves it (the server tells the agent to do this only after you confirm) |
+| `list_monitors` | `monitors:read` | Uptime monitors and heartbeats with their status |
+
+Create a token with the incident scopes (account menu → **API tokens**); the dialog then shows these snippets filled in. **Claude Code**:
+
+```bash
+claude mcp add --transport http teamchat https://YOUR-WORKER/mcp --header "Authorization: Bearer tca_…"
+```
+
+**Cursor**: in `.cursor/mcp.json` in your project (or `~/.cursor/mcp.json` for every project). Don't commit a file that contains the token.
+
+```json
+{
+  "mcpServers": {
+    "teamchat": {
+      "url": "https://YOUR-WORKER/mcp",
+      "headers": { "Authorization": "Bearer tca_…" }
+    }
+  }
+}
+```
+
+Then ask the agent something like *"Check TeamChat for open incidents and investigate the newest one."*
+
+**Agent brief.** Every incident card has an **Agent brief** button (web: a dialog with **Copy**; Android: the share sheet). It's a ready-to-paste prompt with the incident summary, the evidence, what to investigate for that kind of alert, and the ground rules: investigate, explain, propose a fix for review, don't deploy. It works without MCP. Tokens can fetch it too: `GET /api/v1/incidents/:id/brief`.
+
+**Prompt injection.** Alert content comes from outside, so the brief puts every piece of it inside code fences (longer than any fence in the content, so it can't close them) and tells the agent to treat it as data. The MCP server's instructions and the `get_incident` description say the same. Tokens can't reach chat, settings or anything outside their channels' incidents and monitors.
 
 ## Sessions and sign-in
 

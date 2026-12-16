@@ -32,6 +32,8 @@ import {
   resolveIncident,
 } from "./incidents";
 import { SCOPES, type Scope, TokenError, generateToken, parseScopes, requireToken } from "./tokens";
+import { buildBrief } from "./brief";
+import { handleMcp } from "./mcp";
 import type { Attachment, Env, NotifyJob } from "./types";
 
 export { ChannelRoom } from "./channel";
@@ -1016,13 +1018,14 @@ async function route(req: Request, env: Env): Promise<Response> {
     return json({ incidents: await listIncidents(env, [ch.id], { status: incidentStatusParam(url.searchParams.get("status")), limit: Number(url.searchParams.get("limit") ?? 50) }) });
   }
 
-  if ((m = path.match(/^\/api\/incidents\/([^/]+)(?:\/(acknowledge|updates|resolve))?$/))) {
+  if ((m = path.match(/^\/api\/incidents\/([^/]+)(?:\/(acknowledge|updates|resolve|brief))?$/))) {
     const r = /^[\w-]{1,64}$/.test(m[1]) ? await getIncident(env, m[1]) : null;
     if (!r) throw new HttpError(404, "Incident not found");
     await requireMember(env, r.channel_id, me.sub);
     const actor = { name: me.name, userId: me.sub, isAgent: false };
     try {
       if (!m[2] && method === "GET") return json({ incident: await incidentDetail(env, r) });
+      if (m[2] === "brief" && method === "GET") return json({ brief: buildBrief(await incidentDetail(env, r), { mcp: true }) });
       if (m[2] === "acknowledge" && method === "POST") return json(await acknowledgeIncident(env, r, me.name));
       if (m[2] === "updates" && method === "POST") {
         const { text } = await body<{ text?: string }>(req);
@@ -1292,6 +1295,9 @@ async function routeV1(req: Request, env: Env, path: string, method: string): Pr
       const q = new URL(req.url).searchParams;
       return json({ incidents: await tokenIncidents(env, token, incidentStatusParam(q.get("status")), Number(q.get("limit") ?? 50)) });
     }
+    if ((m = path.match(/^\/api\/v1\/incidents\/([^/]+)\/brief$/)) && method === "GET") {
+      return json({ brief: buildBrief(await tokenIncidentDetail(env, await auth("incidents:read"), m[1]), { mcp: true }) });
+    }
     if ((m = path.match(/^\/api\/v1\/incidents\/([^/]+)$/)) && method === "GET") {
       return json({ incident: await tokenIncidentDetail(env, await auth("incidents:read"), m[1]) });
     }
@@ -1320,6 +1326,14 @@ async function rememberServerHost(env: Env, host: string): Promise<void> {
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
+    if (url.pathname === "/mcp") {
+      try {
+        return await handleMcp(req, env);
+      } catch (err) {
+        console.error(err);
+        return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "Internal error" } }, { status: 500 });
+      }
+    }
     if (!url.pathname.startsWith("/api/")) return env.ASSETS.fetch(req);
     if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
 
