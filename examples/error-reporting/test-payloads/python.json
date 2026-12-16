@@ -1,0 +1,10 @@
+{
+  "title": "billing-worker: KeyError: 'customer_id'",
+  "text": "route: /webhooks/stripe\n\nTraceback (most recent call last):\n  File \"/app/billing.py\", line 88, in handle_invoice\n    customer = invoice[\"customer_id\"]\nKeyError: 'customer_id'",
+  "severity": "critical",
+  "key": "err:example-python-1",
+  "source": "teamchat-snippet",
+  "runtime": "python 3.12.7",
+  "error": { "name": "KeyError", "message": "'customer_id'" },
+  "context": { "route": "/webhooks/stripe" }
+}

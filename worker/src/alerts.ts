@@ -1,4 +1,5 @@
 import { type AlertContext, handleAlert } from "./incidents";
+import { parseSentry } from "./sources";
 import type { AlertInfo, Env, Severity } from "./types";
 
 // ---------- Tokens ----------
@@ -28,6 +29,7 @@ interface ParsedAlert {
   title: string;
   text: string;
   key?: string | null;
+  ignore?: string; // recognised, but nothing to post (e.g. a Sentry issue was assigned)
 }
 
 type Json = Record<string, unknown>;
@@ -45,20 +47,36 @@ const str = (v: unknown) => (typeof v === "string" ? v : v == null ? "" : JSON.s
  *  - generic JSON: { title, text|message|description, severity|level|status }
  *  - Prometheus Alertmanager / Grafana alerting: { status, alerts: [{ status, labels, annotations }], ... }
  */
-export function parseAlertPayload(contentType: string, raw: string): ParsedAlert {
-  if (!contentType.includes("json")) {
-    const text = raw.trim();
-    return { severity: "info", title: text.split("\n")[0].slice(0, 120), text };
-  }
-
+export function parseAlertPayload(contentType: string, raw: string, headers?: Headers): ParsedAlert {
   let body: Json;
-  try {
-    body = JSON.parse(raw) as Json;
-  } catch {
-    // Refuse rather than guess: posting it as "info" quietly turned broken critical alerts into
-    // ones that never page anyone. The sender sees the 400 and can fix its JSON.
-    throw new InvalidAlertJson();
+  if (!contentType.includes("json")) {
+    // Browsers send error reports as text/plain JSON (navigator.sendBeacon can't set a JSON
+    // content type without a CORS preflight). Accept that when it's clearly an alert object.
+    const text = raw.trim();
+    let asJson: unknown = null;
+    if (text.startsWith("{")) {
+      try {
+        asJson = JSON.parse(text);
+      } catch {
+        /* plain text that happens to start with { */
+      }
+    }
+    const o = asJson && typeof asJson === "object" ? (asJson as Json) : null;
+    if (!o || typeof o.title !== "string") return { severity: "info", title: text.split("\n")[0].slice(0, 120), text };
+    body = o;
+  } else {
+    try {
+      body = JSON.parse(raw) as Json;
+    } catch {
+      // Refuse rather than guess: posting it as "info" quietly turned broken critical alerts into
+      // ones that never page anyone. The sender sees the 400 and can fix its JSON.
+      throw new InvalidAlertJson();
+    }
   }
+  if (!body || typeof body !== "object") throw new InvalidAlertJson();
+
+  const sentry = parseSentry(headers?.get("Sentry-Hook-Resource") ?? null, body);
+  if (sentry) return sentry;
 
   // Alertmanager / Grafana unified alerting
   if (Array.isArray(body.alerts)) {

@@ -1,0 +1,8 @@
+{
+  "title": "Browser error: TypeError: cart.items is undefined",
+  "text": "Page: https://shop.example/cart\nAt: https://shop.example/assets/app-3f9a.js:1:20412\nBrowser: Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X)\nTypeError: cart.items is undefined",
+  "severity": "warning",
+  "key": "err:example-browser-1",
+  "source": "teamchat-snippet",
+  "runtime": "browser"
+}

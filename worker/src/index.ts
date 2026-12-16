@@ -477,11 +477,12 @@ async function route(req: Request, env: Env): Promise<Response> {
     const raw = await readCapped(req, MAX_WEBHOOK_BODY);
     let parsed: ReturnType<typeof parseAlertPayload>;
     try {
-      parsed = parseAlertPayload(req.headers.get("Content-Type") ?? "", raw);
+      parsed = parseAlertPayload(req.headers.get("Content-Type") ?? "", raw, req.headers);
     } catch (err) {
       if (err instanceof InvalidAlertJson) throw new HttpError(400, err.message);
       throw err;
     }
+    if (parsed.ignore) return json({ ok: true, ignored: parsed.ignore });
     if (!parsed.title && !parsed.text) throw new HttpError(400, "Empty alert");
     await postAlert(
       env,
@@ -489,7 +490,7 @@ async function route(req: Request, env: Env): Promise<Response> {
       { id: `hook:${hook.id}`, name: hook.name },
       { severity: parsed.severity, title: parsed.title || hook.name, source: hook.name, key: parsed.key ?? null },
       parsed.text,
-      { payload: raw, evidence: { webhook: hook.name, contentType: req.headers.get("Content-Type") ?? null } },
+      { payload: raw, evidence: { webhook: hook.name, contentType: req.headers.get("Content-Type") ?? null, sentryResource: req.headers.get("Sentry-Hook-Resource") ?? undefined } },
     );
     await env.DB.prepare(`UPDATE webhooks SET last_used = ? WHERE id = ?`).bind(Date.now(), hook.id).run();
     return json({ ok: true, severity: parsed.severity });
