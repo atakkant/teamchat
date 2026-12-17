@@ -1,0 +1,34 @@
+# Dependabot version updates. Security updates and alerts are switched on in
+# the repository settings (Settings → Code security).
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /worker
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      worker-minor-and-patch:
+        update-types: [minor, patch]
+
+  # Expo pins compatible versions of React Native and its libraries per SDK,
+  # so major upgrades are done by hand with `npx expo install --fix`.
+  - package-ecosystem: npm
+    directory: /mobile
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: "*"
+        update-types: [version-update:semver-major]
+    groups:
+      mobile-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
