@@ -1401,7 +1401,37 @@ $("composer").onsubmit = (e) => {
 };
 
 // ---------- Boot ----------
+// A reset link from `npm run reset-owner-password`: "#reset=<64 hex>".
+const resetToken = (location.hash.match(/reset=([0-9a-f]{64})/) || [])[1] || null;
+if (resetToken) history.replaceState(null, "", location.pathname + location.search);
+
+function showReset() {
+  $("reset-dialog").showModal();
+  $("reset-cancel").onclick = () => {
+    $("reset-dialog").close();
+    if (!state.token) showAuth();
+  };
+  $("reset-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    $("reset-error").textContent = "";
+    if (f.password.value !== f.again.value) {
+      $("reset-error").textContent = "The two passwords don't match.";
+      return;
+    }
+    try {
+      const data = await api("/api/auth/reset", { method: "POST", json: { token: resetToken, password: f.password.value } });
+      localStorage.setItem("token", data.token);
+      localStorage.setItem("user", JSON.stringify(data.user));
+      location.reload();
+    } catch (err) {
+      $("reset-error").textContent = err.message;
+    }
+  };
+}
+
 async function start() {
+  if (resetToken) return showReset();
   if (!state.token) return showAuth();
   $("auth").classList.add("hidden");
   $("app").classList.remove("hidden");

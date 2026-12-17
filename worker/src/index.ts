@@ -442,6 +442,30 @@ async function route(req: Request, env: Env): Promise<Response> {
     return sessionResponse(env, req, { id: user.id, name: user.name, email: user.email });
   }
 
+  // One-time reset link from `npm run reset-owner-password` (made with Cloudflare account access).
+  if (path === "/api/auth/reset" && method === "POST") {
+    const { token, password } = await body<{ token?: string; password?: string }>(req);
+    await limit(env, `reset:ip:${clientIp(req)}`, 20, 15 * 60_000, "Too many attempts. Wait 15 minutes and try again.");
+    if (typeof password !== "string" || password.length < 8) throw new HttpError(400, "Password must be at least 8 characters");
+    if (typeof token !== "string" || !/^[0-9a-f]{64}$/.test(token)) throw new HttpError(400, "This reset link isn't valid");
+    const now = Date.now();
+    // Claim the link atomically, so it can only ever be used once.
+    const claimed = await env.DB.prepare(
+      `UPDATE password_resets SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? RETURNING user_id`,
+    )
+      .bind(now, await sha256Hex(token), now)
+      .first<{ user_id: string }>();
+    if (!claimed) throw new HttpError(400, "This reset link has expired or was already used. Make a new one.");
+    const user = await env.DB.prepare(`SELECT id, name, email FROM users WHERE id = ?`).bind(claimed.user_id).first<{ id: string; name: string; email: string }>();
+    if (!user) throw new HttpError(400, "That account no longer exists");
+    await env.DB.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).bind(await hashPassword(password), user.id).run();
+    // Everyone who was signed in as this person is signed out, then this browser is signed in.
+    await revokeAllSessions(env, user.id);
+    await kickSessions(env, user.id, {});
+    await env.DB.prepare(`DELETE FROM password_resets WHERE user_id = ? OR expires_at < ?`).bind(user.id, now).run();
+    return sessionResponse(env, req, user);
+  }
+
   // Lets the sign-up page show which workspace an invite is for.
   // What an invite link is for, before you accept it. The code goes in the body, not the URL, so it
   // doesn't end up in request logs (the setup token is looked up here too).

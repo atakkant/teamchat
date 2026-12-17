@@ -246,6 +246,21 @@ Then ask the agent something like *"Check TeamChat for open incidents and invest
 - In a channel, a person can send up to 20 messages in 10 seconds and use `@channel`/`@here`/`@everyone` 3 times in 10 minutes. AI replies have a server-wide daily ceiling (`AI_LIMIT_SERVER_PER_DAY`) on top of the per-person and per-workspace quotas.
 - Opening someone's invite link while signed in asks before joining their workspace.
 
+### Locked out? Reset the owner password
+
+There's no email, so "forgot password" works through your Cloudflare account instead. From `worker/`, signed in to Wrangler:
+
+```bash
+npm run reset-owner-password
+```
+
+It prints a one-time link (`https://your-server/#reset=…`). Open it, choose a new password, and you're signed in. If there are several owners, add `-- --email you@example.com`; if it can't tell your server's address, add `-- --url https://your-server`. For a local dev server, add `-- --local`.
+
+- Only someone who can run Wrangler against your Cloudflare account can make a link. The database stores only a SHA-256 hash of it.
+- A link works **once** and for **one hour**. Using it signs that account out everywhere and clears its other links.
+- Owners and admins can still help other people: remove and re-invite them, or (for owners) run the script with their email if they're an owner too.
+- Reset attempts are rate-limited (20 per 15 minutes per IP).
+
 ## Tests
 
 ```bash
@@ -361,7 +376,7 @@ Push notifications don't work in Expo Go on Android. Tapping a notification open
 - **Search.** Use D1 FTS5, or index messages from the Durable Objects.
 - **Per-channel roles.** Roles are per workspace; a channel can't yet have its own admins.
 - **Deleting an account.** Removing someone from a workspace ends their access, but their messages stay in the channels. There's no self-service account deletion or data export yet.
-- **Password reset and email verification.** Both need an email provider. You can change your password while signed in (web and Android), but someone who forgets it has to be removed and re-invited by an owner or admin.
+- **Self-service password reset and email verification.** Both need an email provider. Today you can change your password while signed in, owners can [reset their own password with Wrangler](#locked-out-reset-the-owner-password), and anyone else who forgets theirs is removed and re-invited by an owner or admin.
 
 ## Contributing
 

@@ -178,7 +178,7 @@ export async function startWorker(vars = {}) {
     rmSync(dir, { recursive: true, force: true });
   }
 
-  return { base, port, api, sql, connect, wsHandshake, tick, stop };
+  return { base, port, api, sql, connect, wsHandshake, tick, stop, persistDir: dir, configPath: config };
 }
 
 let counter = 0;
