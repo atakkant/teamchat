@@ -1,15 +1,54 @@
 # TeamChat
 
-Open-source team chat built for being on call. Channels, DMs and AI teammates, with server
-alerts that reach your phone. Runs entirely on Cloudflare's free and low-cost tiers, with an
-Android and iOS app.
+**On-call for vibe coders, with your AI agent as first responder.**
+
+You shipped an app (maybe with a lot of help from an AI) and now it's in production. TeamChat tells you when it breaks, wakes your phone until someone acknowledges it, gives you an AI first look at what went wrong, and hands the incident to your coding agent (Claude Code, Cursor, …), which investigates and **proposes a fix you approve**. It never deploys or changes production on its own.
+
+It's open source and you host it yourself on Cloudflare: one Worker, no servers to run, free-tier friendly. AI is optional and billed to your own API key.
+
+**Who it's for:** solo developers and small teams running a side project, a startup MVP or a client app, who want real alerting without paying for (or configuring) an enterprise on-call tool. It also works as a small team chat, with channels, DMs and an Android app.
 
 ![TeamChat web client](docs/screenshots/web-light.png)
 
-- **Team chat:** workspaces, public and private channels, DMs, file sharing, Markdown, invite-only sign-up and roles.
-- **Alerting:** incoming webhooks (Grafana, Alertmanager and Sentry work out of the box, plus error-reporting snippets for Node, Next.js, browsers and Python), uptime monitors, heartbeats for cron jobs and backups, and a small Linux server agent. Critical alerts push to every phone (the app, web push, ntfy or Telegram), repeat until someone taps **Acknowledge**, and close themselves when the problem is resolved.
-- **AI teammates:** mention `@claude`, `@gemini` or `@llama` in any channel. Replies stream to everyone, with per-person and per-workspace quotas so costs stay bounded.
-- **Self-hosted:** one Cloudflare Worker with D1, R2, Durable Objects and Queues. No servers to run. The mobile app can connect to any TeamChat server.
+## How it works (60 seconds)
+
+1. **Deploy** the Worker with the [Deploy to Cloudflare button](#deploy-to-cloudflare) and sign up as the owner. A **Get started** checklist walks you through the rest.
+2. **Connect your app:** an [uptime monitor](#alerting-server-down-app-errors) for your URL, a [heartbeat](#alerting-server-down-app-errors) for cron jobs and backups, and a webhook for errors ([snippets](#app-errors-node-nextjs-browsers-python-and-sentry) for Node, Next.js, browsers and Python, or [Sentry](#app-errors-node-nextjs-browsers-python-and-sentry)).
+3. **Something breaks:** TeamChat opens an **incident** in your alerts channel. Repeats of the same error fold into it, so an error storm is one incident and one push.
+4. **Your phone rings:** the Android app, [web push, ntfy or Telegram](#phone-alerts-without-the-app-web-push-ntfy-telegram). A critical alert is pushed again every 5 minutes until someone taps **Acknowledge**.
+5. **AI first response (optional):** a short [triage note](#ai-first-response-triage): likely cause, confidence, what to check, a suggested next step. It's a first look, not a fix.
+6. **Your coding agent takes it from there:** it reads the incident over [MCP](#coding-agents-mcp-server-and-agent-brief) (or you paste the **Agent brief**), investigates your code, explains what's wrong and proposes a fix. **You** review it and deploy.
+7. When the problem goes away, the **RESOLVED** alert closes the incident, with a timeline of everything that happened.
+
+## What it costs
+
+**Infrastructure: usually $0.** Everything runs on Cloudflare's [Workers free plan](https://developers.cloudflare.com/workers/platform/pricing/) at small scale. The limits that matter (per day, at the time of writing):
+
+| Free plan limit | What uses it | Typical use |
+|---|---|---|
+| 100,000 Worker requests | page loads, API calls, webhooks, heartbeat pings, the once-a-minute cron (1,440) | a small team stays far below |
+| 100,000 D1 row writes, 5 million row reads | messages, alerts, incidents, rate-limit counters, monitor results | each monitor check writes a row: 25 monitors ≈ 36,000 writes |
+| 10,000 Queue operations | push notifications and AI triage jobs (about 3 operations each) | ≈ 3,000 notifications |
+| 100,000 Durable Object requests | real-time chat connections and messages | |
+
+If you outgrow it, the Workers Paid plan is $5 a month with much higher limits. R2 (file uploads) has a free 10 GB.
+
+**AI: your own key, only if you want it.** Nothing is sent to an AI provider unless you set a key (or explicitly choose Workers AI). Chat replies and triage use **Claude Haiku 5.5** by default ($0.10 per million input tokens, $0.50 per million output tokens):
+
+- One **triage note** is a few thousand input tokens and at most 2,000 output tokens: about **$0.001 or less per incident**. A month with 100 incidents costs around 10 cents.
+- One **@claude chat reply** reads up to 40 recent messages and writes at most 4,096 tokens: usually well under a cent.
+- Quotas cap the worst case: per person, per workspace (300 AI requests a day), per server (1,000 a day) and 20 triages per workspace an hour. All configurable in `wrangler.jsonc`.
+- Gemini (`GEMINI_API_KEY`) and Llama on Workers AI (Cloudflare's free daily allowance) are alternatives. What's sent where, and how to turn it off: [AI_POLICY.md](AI_POLICY.md).
+
+**Your coding agent** (Claude Code, Cursor, …) runs on your own subscription or key, as it already does. TeamChat only gives it the incident.
+
+## Features
+
+- **Alerting:** uptime monitors, heartbeats for cron jobs and backups, incoming webhooks, error-reporting snippets, Sentry, and [more sources](#more-alert-sources-grafana-alertmanager-and-the-linux-server-agent) (Grafana, Alertmanager, a Linux server agent). Critical alerts push to every phone and repeat until someone acknowledges them.
+- **Incidents:** repeats fold in, a timeline with the evidence (secrets redacted before they're stored), resolve by alert, by hand or by agent.
+- **AI first responder:** an optional AI triage note on each incident, an MCP server and API tokens limited to chosen channels for your coding agent, and a copy-paste Agent brief.
+- **Team chat:** workspaces, public and private channels, DMs, file sharing, Markdown, invite-only sign-up and roles. Mention `@claude`, `@gemini` or `@llama` in any channel and the reply streams to everyone.
+- **Self-hosted:** one Cloudflare Worker with D1, R2, Durable Objects and Queues. The Android app can connect to any TeamChat server.
 
 ```
 teamchat/
@@ -90,7 +129,7 @@ curl -X POST 'https://YOUR-WORKER/api/hooks/<token>' \
 | `text` | Details (also `message`, `description`) |
 | `severity` | `critical` / `warning` / `info` / `resolved`. Common synonyms work too: `error`, `fatal`, `warn`, `ok` |
 
-A plain-text body works too and arrives as an `info` alert. Prometheus **Alertmanager** and **Grafana** alerting payloads are recognised automatically: point their webhook contact point at the URL. Messages from webhooks never trigger the AI.
+A plain-text body works too and arrives as an `info` alert. Grafana, Alertmanager and Sentry payloads are recognised automatically (see [more alert sources](#more-alert-sources-grafana-alertmanager-and-the-linux-server-agent)). Messages from webhooks never trigger chat AI replies.
 
 Sending an alert from your own app's error handler, for example in Node.js:
 
@@ -124,30 +163,6 @@ Each person chooses how they're woken up, under the account menu → **Phone ale
 - **Telegram.** Create a bot with [@BotFather](https://t.me/BotFather) (`/newbot`), paste its token, send the bot any message and press **Find my chat**. Alerts arrive as messages with an **Acknowledge** button, which opens a page with one button (so link previews can't acknowledge anything).
 
 Each route sends either *critical and warning alerts* (with their RESOLVED) or *critical alerts only*; chat messages and info alerts don't go to routes. **Send a test alert** checks everything you've set up. Topic names, tokens and chat ids are encrypted in D1 (AES-GCM, with a key derived from `JWT_SECRET`) and never shown again; changing `JWT_SECRET` means adding routes again. Acknowledge links are signed, name the alert and the person, expire after a day, and still require that person to be in the channel. ntfy servers must be public `https` URLs, and web push only goes to real browser push services. Links in notifications use the URL you opened TeamChat on when setting them up, or `PUBLIC_URL` if you set it.
-
-### Server agent (Linux)
-
-`worker/public/agent/` is a small bash agent that is served by the Worker. It runs every minute from a systemd timer. Each run it pings a heartbeat, so you hear about it if the server dies, freezes or loses its network. It also checks the server and posts to a webhook when something breaks, and again when it recovers:
-
-| Check | Severity |
-|---|---|
-| A listed systemd service isn't active, or any systemd unit has failed | critical, with its last log lines |
-| A Docker container is unhealthy or restarting, or a listed container isn't running | critical, with its last log lines |
-| Disk ≥ 90% / ≥ 97% | warning / critical |
-| Available memory < 10% | warning |
-| Server rebooted | info |
-
-Install it with a heartbeat (every 1 min, 3 min grace) and a webhook from ⚙:
-
-```bash
-curl -fsSL https://YOUR-WORKER/agent/install.sh | sudo SERVICES='nginx postgresql' CONTAINERS='app' bash
-```
-
-It asks for the heartbeat and webhook URLs, so they stay out of your shell history and the process list. (For unattended installs, pass `HEARTBEAT_URL='…' WEBHOOK_URL='…'` the same way as `SERVICES`.) It only downloads the agent over HTTPS.
-
-Settings live in `/etc/teamchat-agent.conf`. Run `teamchat-agent --test` to send a test alert.
-
-Treat a webhook URL like a password: anyone who has it can post to the channel. If one leaks, delete it in ⚙ and create a new one.
 
 ## Workspaces, roles and invites
 
@@ -368,6 +383,36 @@ cp .env.example .env
 
 Push notifications don't work in Expo Go on Android. Tapping a notification opens that channel or DM.
 
+## More alert sources: Grafana, Alertmanager and the Linux server agent
+
+### Grafana and Prometheus Alertmanager
+
+Their alerting payloads are recognised automatically: create an incoming webhook (⚙ → Incoming webhooks) and point a Grafana **webhook contact point**, or an Alertmanager `webhook_configs` receiver, at its URL. Alert names, instances and annotations become the incident's title and text, the payload (secrets redacted) is kept as evidence, firing alerts open or fold into an incident, and resolved ones close it. The group key is the dedup key.
+
+### Linux server agent
+
+`worker/public/agent/` is a small bash agent that is served by the Worker. It runs every minute from a systemd timer. Each run it pings a heartbeat, so you hear about it if the server dies, freezes or loses its network. It also checks the server and posts to a webhook when something breaks, and again when it recovers:
+
+| Check | Severity |
+|---|---|
+| A listed systemd service isn't active, or any systemd unit has failed | critical, with its last log lines |
+| A Docker container is unhealthy or restarting, or a listed container isn't running | critical, with its last log lines |
+| Disk ≥ 90% / ≥ 97% | warning / critical |
+| Available memory < 10% | warning |
+| Server rebooted | info |
+
+Install it with a heartbeat (every 1 min, 3 min grace) and a webhook from ⚙:
+
+```bash
+curl -fsSL https://YOUR-WORKER/agent/install.sh | sudo SERVICES='nginx postgresql' CONTAINERS='app' bash
+```
+
+It asks for the heartbeat and webhook URLs, so they stay out of your shell history and the process list. (For unattended installs, pass `HEARTBEAT_URL='…' WEBHOOK_URL='…'` the same way as `SERVICES`.) It only downloads the agent over HTTPS.
+
+Settings live in `/etc/teamchat-agent.conf`. Run `teamchat-agent --test` to send a test alert.
+
+Treat a webhook URL like a password: anyone who has it can post to the channel. If one leaks, delete it in ⚙ and create a new one.
+
 ## Not built yet (natural next steps)
 
 - **Unread counts and badges.** Track a last-read message per user in D1. Today each client only has a socket for the channel it has open.
@@ -376,11 +421,12 @@ Push notifications don't work in Expo Go on Android. Tapping a notification open
 - **Search.** Use D1 FTS5, or index messages from the Durable Objects.
 - **Per-channel roles.** Roles are per workspace; a channel can't yet have its own admins.
 - **Deleting an account.** Removing someone from a workspace ends their access, but their messages stay in the channels. There's no self-service account deletion or data export yet.
+- **Vercel log drains** as an alert source. Until then, use the [error-reporting snippets](#app-errors-node-nextjs-browsers-python-and-sentry) or Sentry.
 - **Self-service password reset and email verification.** Both need an email provider. Today you can change your password while signed in, owners can [reset their own password with Wrangler](#locked-out-reset-the-owner-password), and anyone else who forgets theirs is removed and re-invited by an owner or admin.
 
 ## Contributing
 
-Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md); you'll be asked to sign the [Contributor License Agreement](CLA.md) on your first pull request. Please report security problems privately as described in [SECURITY.md](SECURITY.md).
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md); you'll be asked to sign the [Contributor License Agreement](CLA.md) on your first pull request. Please report security problems privately as described in [SECURITY.md](SECURITY.md). How AI is used to build the project, and what the product sends to AI providers, is in [AI_POLICY.md](AI_POLICY.md).
 
 ## License
 
