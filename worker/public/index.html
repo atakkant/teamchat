@@ -203,6 +203,17 @@
     </div>
   </dialog>
 
+  <dialog id="reset-dialog">
+    <form class="card settings" id="reset-form">
+      <h3>Set a new password</h3>
+      <p class="muted small">This one-time link was made with <code>npm run reset-owner-password</code>. Saving signs the account out everywhere else and signs you in here.</p>
+      <label>New password <input name="password" type="password" minlength="8" required autocomplete="new-password" /></label>
+      <label>Again <input name="again" type="password" minlength="8" required autocomplete="new-password" /></label>
+      <p class="error" id="reset-error"></p>
+      <div class="hook-actions"><button type="submit" class="btn">Save and sign in</button> <button type="button" id="reset-cancel">Cancel</button></div>
+    </form>
+  </dialog>
+
   <dialog id="welcome-dialog">
     <div class="card settings">
       <div class="settings-head">
