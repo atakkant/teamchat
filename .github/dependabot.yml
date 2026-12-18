@@ -11,19 +11,11 @@ updates:
       worker-minor-and-patch:
         update-types: [minor, patch]
 
-  # Expo pins compatible versions of React Native and its libraries per SDK,
-  # so major upgrades are done by hand with `npx expo install --fix`.
-  - package-ecosystem: npm
-    directory: /mobile
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    ignore:
-      - dependency-name: "*"
-        update-types: [version-update:semver-major]
-    groups:
-      mobile-minor-and-patch:
-        update-types: [minor, patch]
+  # No version updates for mobile/: every dependency there (expo, expo-*,
+  # react, react-native, react-native-*, @types/react, typescript) is pinned
+  # by the Expo SDK, and Dependabot doesn't know those pins. Update them with
+  # `npx expo install --fix` (and `npx expo install expo@^<next SDK>` for an
+  # SDK upgrade). Dependabot security updates still cover mobile/.
 
   - package-ecosystem: github-actions
     directory: /

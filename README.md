@@ -383,6 +383,8 @@ cp .env.example .env
 
 Push notifications don't work in Expo Go on Android. Tapping a notification opens that channel or DM.
 
+**Updating dependencies:** the app's packages are pinned by the Expo SDK, so update them with `npx expo install --fix` (check with `npx expo install --check`) rather than `npm update`. Dependabot only opens security updates for `mobile/`.
+
 ## More alert sources: Grafana, Alertmanager and the Linux server agent
 
 ### Grafana and Prometheus Alertmanager
