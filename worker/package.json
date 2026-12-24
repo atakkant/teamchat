@@ -40,12 +40,12 @@
     }
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^1.21.0"
+    "@anthropic-ai/sdk": "^1.23.0"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261214.1",
+    "@cloudflare/workers-types": "^5.20261217.1",
     "tsx": "^4.23.16",
-    "typescript": "^7.0.2",
-    "wrangler": "^4.173.1"
+    "typescript": "^7.1.2",
+    "wrangler": "^4.176.0"
   }
 }
