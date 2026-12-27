@@ -170,7 +170,7 @@ Each person chooses how they're woken up, under the account menu → **Phone ale
 - **ntfy.** Install the [ntfy](https://ntfy.sh) app, subscribe to a hard-to-guess topic, and add it (ntfy.sh, or your own ntfy server with an optional access token). Critical alerts use priority 5 (max), warnings priority 4, and alerts carry an **Acknowledge** action that acknowledges straight from the notification.
 - **Telegram.** Create a bot with [@BotFather](https://t.me/BotFather) (`/newbot`), paste its token, send the bot any message and press **Find my chat**. Alerts arrive as messages with an **Acknowledge** button, which opens a page with one button (so link previews can't acknowledge anything).
 
-Each route sends either *critical and warning alerts* (with their RESOLVED) or *critical alerts only*; chat messages and info alerts don't go to routes. **Send a test alert** checks everything you've set up. Topic names, tokens and chat ids are encrypted in D1 (AES-GCM, with a key derived from `JWT_SECRET`) and never shown again; changing `JWT_SECRET` means adding routes again. Acknowledge links are signed, name the alert and the person, expire after a day, and still require that person to be in the channel. ntfy servers must be public `https` URLs, and web push only goes to real browser push services. Links in notifications use the URL you opened TeamChat on when setting them up, or `PUBLIC_URL` if you set it.
+Each route sends either *critical and warning alerts* (with their RESOLVED, and your agent's updates on incidents at normal priority) or *critical alerts only*. Chat messages, info alerts and AI triage notes don't go to ntfy or Telegram: a triage note follows seconds after the alert that just rang, so read it in the channel or the incident's timeline. (The app and web push get it like any other message, if the channel notifies for every message.) **Send a test alert** checks everything you've set up. Topic names, tokens and chat ids are encrypted in D1 (AES-GCM, with a key derived from `JWT_SECRET`) and never shown again; changing `JWT_SECRET` means adding routes again. Acknowledge links are signed, name the alert and the person, expire after a day, and still require that person to be in the channel. ntfy servers must be public `https` URLs, and web push only goes to real browser push services. Links in notifications use the URL you opened TeamChat on when setting them up, or `PUBLIC_URL` if you set it.
 
 ## Workspaces, roles and invites
 
@@ -228,7 +228,7 @@ Your coding agent (Claude Code, Cursor, …) can be the **first responder**: it 
 | `list_open_incidents` | `incidents:read` | Open and acknowledged incidents (optionally resolved ones too) |
 | `get_incident` | `incidents:read` | One incident with its timeline and evidence, secrets redacted |
 | `acknowledge_incident` | `incidents:write` | "I'm on it": stops the reminder pushes |
-| `post_incident_update` | `incidents:write` | Posts findings to the channel (pushed to phones) and the timeline |
+| `post_incident_update` | `incidents:write` | Posts findings to the channel (pushed to phones, and to ntfy and Telegram routes set to critical and warning) and the timeline |
 | `resolve_incident` | `incidents:write` | Resolves it (the server tells the agent to do this only after you confirm) |
 | `list_monitors` | `monitors:read` | Uptime monitors and heartbeats with their status |
 
