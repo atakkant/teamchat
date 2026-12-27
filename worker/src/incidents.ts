@@ -49,6 +49,8 @@ export interface IncidentRow {
 export interface AlertContext {
   payload?: string;
   evidence?: Record<string, unknown>;
+  /** Called before the alert posts an info message or opens an incident; throws to refuse it. Repeats don't call it. */
+  beforeNew?: () => Promise<void>;
 }
 
 interface ChannelRow {
@@ -193,6 +195,7 @@ export async function handleAlert(
 
   // Test alerts and info messages don't open incidents.
   if (bot.id.startsWith("test:") || alert.severity === "info") {
+    await ctx.beforeNew?.();
     await postToChannel(env, ch, author, text, alert);
     return true;
   }
@@ -221,6 +224,13 @@ export async function handleAlert(
       throw new AlertDeliveryError();
     });
     return true;
+  }
+
+  if (ctx.beforeNew) {
+    const known = await env.DB.prepare(`SELECT 1 FROM incidents WHERE channel_id = ? AND source_id = ? AND group_key = ? AND status != 'resolved'`)
+      .bind(ch.id, author.userId, groupKey)
+      .first();
+    if (!known) await ctx.beforeNew();
   }
 
   // Critical or warning: open a new incident or fold into the open one, and decide whether this alert
