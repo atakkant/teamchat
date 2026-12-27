@@ -4,3 +4,5 @@ node_modules/
 .expo/
 dist/
 *.log
+__pycache__/
+*.pyc
