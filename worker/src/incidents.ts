@@ -4,7 +4,7 @@ import type { AlertInfo, ChatMessage, Env, Severity } from "./types";
 /**
  * Incidents. A critical or warning alert opens one; repeats of the same alert (same channel, source
  * and key) fold into it instead of posting again, so an error storm is one incident and one push.
- * A RESOLVED alert closes it, using the same matching rule as auto-resolve always has: with a key,
+ * A webhook alert without a key is grouped by its title (see groupKeyFor). A RESOLVED alert closes it, using the same matching rule as auto-resolve always has: with a key,
  * the incidents with that key; without one, every open incident from that source.
  *
  * The first alert message is the incident's card in the channel. Reminders (pending_alerts) still
@@ -62,6 +62,32 @@ function sourceOf(botId: string): { type: string; ref: string | null } {
   const m = botId.match(/^(hook|monitor|heartbeat):(.+)$/);
   if (!m) return { type: "other", ref: null };
   return { type: m[1] === "hook" ? "webhook" : m[1], ref: m[2] };
+}
+
+const TITLE_KEY = "~title:"; // derived from the title
+const SENT_KEY = "~key:"; // a sender's key that starts with "~", escaped so it can't pass for a derived one
+
+/**
+ * What decides whether two alerts are the same problem. The sender's key, if there is one. Without
+ * one, a webhook can report many unrelated problems, so its title decides: lowercase, with numbers
+ * and long hex ids left out ("Job 41 failed" and "Job 42 failed" are the same). A monitor or a
+ * heartbeat watches one thing, so it has one incident however its alerts are worded.
+ */
+export function groupKeyFor(sourceType: string, key: string | null | undefined, title: string): string {
+  if (key) return key.startsWith("~") ? SENT_KEY + key : key;
+  if (sourceType !== "webhook") return "";
+  const normal = title
+    .toLowerCase()
+    .replace(/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|\b[0-9a-f]{8,}\b|\d+/g, "#")
+    .replace(/\s+/g, " ")
+    .trim();
+  return TITLE_KEY + normal;
+}
+
+/** The key as the sender wrote it, or null if it sent none. */
+function sentKey(groupKey: string): string | null {
+  if (groupKey.startsWith(SENT_KEY)) return groupKey.slice(SENT_KEY.length);
+  return groupKey.startsWith(TITLE_KEY) ? null : groupKey || null;
 }
 
 async function channelRow(env: Env, channelId: string): Promise<ChannelRow | null> {
@@ -139,7 +165,8 @@ export async function handleAlert(
   }
 
   const now = Date.now();
-  const groupKey = alert.key ?? "";
+  const src = sourceOf(bot.id);
+  const groupKey = groupKeyFor(src.type, alert.key, redact(alert.title));
 
   if (alert.severity === "resolved") {
     const { results: closed } = await env.DB.prepare(
@@ -160,7 +187,6 @@ export async function handleAlert(
   }
 
   // Critical or warning: open a new incident or fold into the open one, in one statement.
-  const src = sourceOf(bot.id);
   const row = await env.DB.prepare(
     `INSERT INTO incidents (id, workspace_id, channel_id, source_id, source_type, source_ref, source_name, group_key, title, severity,
                             opened_at, last_alert_at)
@@ -238,7 +264,7 @@ export function summarize(r: IncidentRow): IncidentSummary {
     severity: r.severity,
     status: r.status,
     source: { type: r.source_type, name: r.source_name, id: r.source_ref },
-    key: r.group_key || null,
+    key: sentKey(r.group_key),
     messageId: r.message_id,
     alertCount: r.alert_count,
     openedAt: r.opened_at,

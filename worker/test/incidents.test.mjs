@@ -111,6 +111,33 @@ describe("incidents from alerts", () => {
   });
 });
 
+describe("alerts without a key", () => {
+  let url;
+  const send = (title, severity = "critical") =>
+    fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title, severity }) });
+  const mine = async (status = "open") => (await incidents(status)).filter((i) => i.source.name === "Keyless");
+  const titles = ["Newsletter job slow", "DATABASE DOWN", "Payments failing"];
+
+  test("different titles give a message, an incident and a reminder each", async () => {
+    url = (await w.api(`/api/channels/${ch}/webhooks`, { token: owner.token, json: { name: "Keyless" } })).url;
+    for (const t of titles) await send(t);
+    for (const t of titles) await sock.waitFor((f) => f.type === "message" && f.message.alert?.title === t);
+    const list = await mine();
+    assert.deepEqual(list.map((i) => i.title).sort(), [...titles].sort());
+    assert.ok(list.every((i) => i.alertCount === 1 && i.key === null));
+    assert.equal(w.sql(`SELECT COUNT(*) AS n FROM pending_alerts WHERE source_name = 'Keyless' AND acked_at IS NULL`)[0].n, 3);
+  });
+
+  test("the same title again folds; a keyless RESOLVED closes them all", async () => {
+    await send("Database down");
+    const db = (await mine()).find((i) => i.title === "DATABASE DOWN");
+    assert.equal(db.alertCount, 2);
+    await send("Everything is fine", "resolved");
+    assert.equal((await mine()).length, 0);
+    assert.equal(w.sql(`SELECT COUNT(*) AS n FROM pending_alerts WHERE source_name = 'Keyless' AND acked_at IS NULL`)[0].n, 0);
+  });
+});
+
 describe("incidents through API tokens", () => {
   let reader, writer, elsewhere, inc;
   before(async () => {
