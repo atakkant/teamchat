@@ -20,6 +20,10 @@ export interface Env {
   AI_MODEL: string;
   AI_EFFORT: string;
   AI_NAME: string;
+  // Alert timing (numbers as strings, from wrangler vars). Defaults are in alert-timing.ts.
+  ALERT_QUIET_MINUTES?: string;
+  ALERT_RENOTIFY_MINUTES?: string;
+  INCIDENT_AUTO_RESOLVE_HOURS?: string;
   // AI quotas (numbers as strings, from wrangler vars). Defaults are in limits.ts.
   AI_LIMIT_PER_MINUTE?: string;
   AI_LIMIT_PER_DAY?: string;

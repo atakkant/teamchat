@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { postAlert } from "../../src/alerts";
-import { getIncident, summarize } from "../../src/incidents";
+import { acknowledgeIncident, autoResolveIncidents, getIncident, summarize } from "../../src/incidents";
 import type { Severity } from "../../src/types";
 import { fakeEnv } from "./fake-env";
 
@@ -64,4 +64,129 @@ test("monitors and heartbeats keep one incident per source, whatever the title s
   await send(f, "Site is DOWN", "critical", null, mon);
   await send(f, "Site is back up", "resolved", null, mon);
   assert.deepEqual(open(f).map((r) => r.source_type), ["heartbeat"]);
+});
+
+// ---------- Recurrence, slow repeats and auto-resolve ----------
+
+const MIN = 60_000;
+const DAY = 24 * 60 * MIN;
+const events = (f: Fake, type: string) => f.sql(`SELECT * FROM incident_events WHERE type = ?`, type);
+const reminders = (f: Fake) => f.sql(`SELECT * FROM pending_alerts WHERE acked_at IS NULL`);
+/** Pretends everything so far happened this much earlier. */
+function age(f: Fake, ms: number) {
+  f.sql(`UPDATE incidents SET opened_at = opened_at - ?1, last_alert_at = last_alert_at - ?1, notified_at = notified_at - ?1`.replaceAll("?1", String(ms)));
+  f.sql(`UPDATE pending_alerts SET created_at = created_at - ${ms}, last_notified = last_notified - ${ms}`);
+}
+const acknowledge = async (f: Fake) => acknowledgeIncident(f.env, (await getIncident(f.env, open(f)[0].id as string))!, "Ops");
+
+test("a repeat within the quiet period folds silently, acknowledged or not", async () => {
+  const f = fakeEnv();
+  await send(f, "DB down", "critical", "db");
+  age(f, 59 * MIN);
+  await send(f, "DB down", "critical", "db");
+  await acknowledge(f);
+  age(f, 59 * MIN);
+  await send(f, "DB down", "critical", "db");
+  assert.equal(f.posts.length, 1);
+  assert.equal(open(f)[0].status, "acknowledged");
+  assert.equal(open(f)[0].alert_count, 3);
+});
+
+test("an acknowledged incident that fires again after the quiet period reopens and notifies", async () => {
+  const f = fakeEnv();
+  await send(f, "DB down", "critical", "db");
+  await acknowledge(f);
+  assert.equal(reminders(f).length, 0);
+  age(f, 3 * DAY);
+  await send(f, "DB down", "critical", "db");
+  assert.equal(f.posts.length, 2);
+  assert.equal(f.posts[1].alert!.severity, "critical");
+  const [inc] = open(f);
+  assert.deepEqual([inc.status, inc.acked_at, inc.acked_by, inc.message_id], ["open", null, null, f.posts[1].id]);
+  assert.deepEqual(reminders(f).map((r) => r.message_id), [f.posts[1].id]);
+  assert.equal(events(f, "recurred").length, 1);
+  await send(f, "DB down", "critical", "db");
+  assert.equal(f.posts.length, 2, "the next repeat folds again");
+});
+
+test("a warning that comes back after the quiet period notifies, without reminders", async () => {
+  const f = fakeEnv();
+  await send(f, "Disk 80%", "warning", "disk");
+  age(f, 2 * 60 * MIN);
+  await send(f, "Disk 81%", "warning", "disk");
+  assert.equal(f.posts.length, 2);
+  assert.equal(reminders(f).length, 0);
+});
+
+test("two repeats at the same moment after the quiet period notify once", async () => {
+  const f = fakeEnv();
+  await send(f, "DB down", "critical", "db");
+  await acknowledge(f);
+  age(f, 3 * DAY);
+  await Promise.all([1, 2, 3, 4].map(() => send(f, "DB down", "critical", "db")));
+  assert.equal(f.posts.length, 2);
+  assert.equal(reminders(f).length, 1);
+  assert.equal(events(f, "recurred").length, 1);
+  assert.equal(open(f)[0].alert_count, 5);
+});
+
+test("an unacknowledged critical incident that never goes quiet notifies hourly once its reminders end", async () => {
+  const f = fakeEnv();
+  const fire = async (minutes: number) => {
+    for (let i = 0; i < minutes; i += 10) {
+      age(f, 10 * MIN);
+      await send(f, "DB down", "critical", "db");
+    }
+  };
+  await send(f, "DB down", "critical", "db");
+  await fire(120);
+  assert.equal(f.posts.length, 1, "its reminders are still running");
+  f.sql(`UPDATE pending_alerts SET repeats = 12, last_notified = ${Date.now()}`);
+  await fire(50);
+  assert.equal(f.posts.length, 1);
+  await fire(10);
+  assert.equal(f.posts.length, 2, "an hour after the last reminder");
+  assert.equal(f.posts[1].remind, false, "one push, not another hour of reminders");
+  assert.equal(events(f, "still_firing").length, 1);
+  await fire(120);
+  assert.equal(f.posts.length, 4);
+  await acknowledge(f);
+  await fire(180);
+  assert.equal(f.posts.length, 4, "acknowledged: someone is on it");
+});
+
+test("the quiet period and the slow repeat are configurable", async () => {
+  const f = fakeEnv({ ALERT_QUIET_MINUTES: "10", ALERT_RENOTIFY_MINUTES: "nonsense" });
+  await send(f, "DB down", "critical", "db");
+  age(f, 11 * MIN);
+  await send(f, "DB down", "critical", "db");
+  assert.equal(f.posts.length, 2);
+});
+
+test("only webhook incidents with no alert for 24 hours are resolved automatically", async () => {
+  const f = fakeEnv();
+  await send(f, "Old", "critical", "old");
+  await send(f, "Acked", "critical", "acked");
+  await send(f, "Site is DOWN", "critical", null, { id: "monitor:m1", name: "Uptime monitor" });
+  await send(f, "Backup missed its check-in", "critical", null, { id: "heartbeat:b1", name: "Heartbeat" });
+  f.sql(`UPDATE incidents SET status = 'acknowledged' WHERE title = 'Acked'`);
+  age(f, 25 * 60 * MIN);
+  await send(f, "Recent", "warning", "recent");
+  const posts = f.posts.length;
+  await autoResolveIncidents(f.env);
+  assert.deepEqual(open(f).map((r) => r.title), ["Site is DOWN", "Backup missed its check-in", "Recent"]);
+  const done = events(f, "resolve");
+  assert.equal(done.length, 2);
+  assert.match(done[0].text as string, /automatically.*24 hours/);
+  assert.equal(JSON.parse(done[0].data as string).automatic, true);
+  assert.equal(f.posts.length, posts, "recorded in the timeline, not pushed");
+  assert.deepEqual(reminders(f).map((r) => r.title), ["Site is DOWN", "Backup missed its check-in"]);
+});
+
+test("auto-resolve can be turned off", async () => {
+  const f = fakeEnv({ INCIDENT_AUTO_RESOLVE_HOURS: "0" });
+  await send(f, "Old", "critical", "old");
+  age(f, 30 * DAY);
+  await autoResolveIncidents(f.env);
+  assert.equal(open(f).length, 1);
 });

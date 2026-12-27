@@ -45,7 +45,7 @@ export async function cleanupLimits(env: Env, now = Date.now()): Promise<void> {
 const MINUTE = 60_000;
 const DAY = 86400_000;
 
-function num(v: string | undefined, fallback: number): number {
+export function num(v: string | undefined, fallback: number): number {
   const n = Number(v);
   return v !== undefined && v !== "" && Number.isFinite(n) ? n : fallback;
 }

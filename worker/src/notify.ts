@@ -1,3 +1,4 @@
+import { MAX_REMINDERS, REMIND_EVERY_MS } from "./alert-timing";
 import { deliverPhone } from "./phone";
 import { runTriage } from "./triage";
 import type { Env, NotifyJob, Severity, TriageQueueJob } from "./types";
@@ -15,9 +16,6 @@ interface ExpoPushMessage {
   interruptionLevel?: "active" | "time-sensitive"; // iOS: time-sensitive breaks through Focus modes
   categoryId?: string; // "alert" shows the Acknowledge button on the notification
 }
-
-const REMIND_EVERY_MS = 5 * 60 * 1000;
-const MAX_REMINDERS = 12; // one hour of nagging, then it stays in the channel unacknowledged
 
 const SEVERITY_ICON: Record<Severity, string> = {
   critical: "🔴",

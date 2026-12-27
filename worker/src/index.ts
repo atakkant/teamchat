@@ -25,6 +25,7 @@ import {
 import {
   IncidentError,
   acknowledgeIncident,
+  autoResolveIncidents,
   getIncident,
   incidentDetail,
   listIncidents,
@@ -1609,6 +1610,6 @@ export default {
   },
 
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(Promise.all([runMonitors(env), checkHeartbeats(env), runReminders(env), cleanupLimits(env)]));
+    ctx.waitUntil(Promise.all([runMonitors(env), checkHeartbeats(env), runReminders(env), cleanupLimits(env), autoResolveIncidents(env)]));
   },
 } satisfies ExportedHandler<Env, NotifyJob>;

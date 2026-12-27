@@ -97,6 +97,12 @@ Any channel can be an **alert channel**: open it in the web app, click **⚙**, 
 
 **Incidents:** a critical or warning alert opens an **incident**, shown as a card on the alert message (status, how many alerts, **Details**, **Post update**, **Resolve**). While it's open, the same alert firing again (same channel, source and `key`) **folds into it**: the count goes up and it's added to the timeline, but nothing new is posted or pushed, so an error storm is one incident and one push. A webhook alert **without a `key`** is matched by its title instead, ignoring case, numbers and long hex ids: "Job 41 failed" and "job 42 failed" are the same incident, "Database down" is another. That also means "db-1 down" and "db-2 down" are one incident, so send a `key` whenever a number tells two problems apart. A monitor or heartbeat always has one incident at a time. A warning that turns critical posts again. A **RESOLVED** alert with the same `key` resolves it, and one with no key resolves every open incident from that source; so does **Resolve** on the card, or an agent with an API token. Acknowledging the alert message acknowledges the incident and stops all its reminders.
 
+A repeat isn't silent forever:
+
+- **It comes back.** When an alert arrives after a quiet period (no alerts for 60 minutes, `ALERT_QUIET_MINUTES`), it posts and pushes again, a critical one starts new reminders, and an acknowledged incident is open again. The timeline says so. Acknowledging any of an incident's messages covers all of them.
+- **It never stops.** A critical incident nobody has acknowledged that keeps firing posts and pushes once an hour (`ALERT_RENOTIFY_MINUTES`) after its reminders have ended, for as long as alerts keep arriving. An acknowledged one stays silent while it keeps firing: someone is on it.
+- **Nobody says it's over.** A webhook incident with no alert for 24 hours (`INCIDENT_AUTO_RESOLVE_HOURS`, `0` turns this off) is resolved, and its timeline says that was automatic. Nothing is posted or pushed. If your tool reports a problem once and only speaks again when it's fixed, as Sentry's metric alerts do, raise this or turn it off. Monitors and heartbeats report their own recovery, so their incidents are never resolved this way.
+
 Each incident keeps a **timeline**: alerts, repeats, acknowledgements, updates from people and agents, and the resolution, with the evidence: the sender's raw payload, and for monitors the HTTP status, final URL, timing, keyword result and the start of the response. Things that look like secrets (passwords, tokens, API keys, cookies, `Authorization` headers, credentials in URLs, private keys) are **redacted before they're stored**, so they never reach the timeline, an agent or an AI model. The chat message itself shows the alert as it was sent.
 
 | Endpoint | Who |
@@ -144,7 +150,7 @@ process.on("uncaughtException", async (err) => {
 });
 ```
 
-**Acknowledge:** critical and warning alerts have an **Acknowledge** button in the app, the web client and on the phone notification itself. Everyone in the channel sees who acknowledged it. A critical alert nobody has acknowledged is pushed again every 5 minutes, up to 12 times. A **RESOLVED** alert from the same source closes it automatically. For webhooks, send the same `key` on the problem and its resolution (`dedup_key`, `fingerprint` and Alertmanager's `groupKey` also work). Without a key, alerts are grouped by title, and a RESOLVED alert closes every open alert from that webhook.
+**Acknowledge:** critical and warning alerts have an **Acknowledge** button in the app, the web client and on the phone notification itself. Everyone in the channel sees who acknowledged it. A critical alert nobody has acknowledged is pushed again every 5 minutes, up to 12 times (then hourly, if it's still firing). A **RESOLVED** alert from the same source closes it automatically. For webhooks, send the same `key` on the problem and its resolution (`dedup_key`, `fingerprint` and Alertmanager's `groupKey` also work). Without a key, alerts are grouped by title, and a RESOLVED alert closes every open alert from that webhook.
 
 ### App errors: Node, Next.js, browsers, Python and Sentry
 
@@ -353,6 +359,9 @@ Settings for self-hosters, under `vars` in `wrangler.jsonc`:
   (`claude-haiku-5-5`, $0.10 per million input tokens and $0.50 per million output tokens at the time of
   writing), the cheapest. Claude Sonnet 5.5 costs 20 times as much and Claude Opus 5.5 40 times. `AI_MODEL` takes any model ID from
   [Anthropic's model list](https://docs.claude.com/en/docs/about-claude/models/overview).
+- `ALERT_QUIET_MINUTES`, `ALERT_RENOTIFY_MINUTES` and `INCIDENT_AUTO_RESOLVE_HOURS`: when an open
+  incident notifies again, and when a silent one is resolved (see
+  [Alerting](#alerting-server-down-app-errors)).
 - `ALLOW_WORKSPACE_CREATION`: `"false"` stops members creating their own workspaces on your
   server. You can still invite people to the existing ones.
 
