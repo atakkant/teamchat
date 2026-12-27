@@ -3,7 +3,12 @@ import type { IncidentEvent, IncidentSummary } from "./incidents";
 /**
  * The "Agent brief": a ready-to-paste prompt for a coding agent (Claude Code, Cursor, …) with the
  * incident's summary and evidence, what to investigate, and the ground rules: propose a fix for the
- * human to review, never deploy. Everything from the alert is fenced off as data.
+ * human to review, never deploy.
+ *
+ * Anyone who can reach a webhook can choose an alert's title and text, and people choose the names of
+ * webhooks, monitors, channels and themselves. All of that goes inside code fences, marked as data.
+ * Outside them there is only fixed text and values this server generates: ids, statuses, severities,
+ * types, times and counts. Keep it that way when adding a line.
  */
 
 type Detail = IncidentSummary & { channel: string | null; timeline: IncidentEvent[] };
@@ -23,12 +28,12 @@ const when = (t: number | null) => (t ? new Date(t).toISOString().replace("T", "
 function investigate(d: Detail, evidence: Record<string, unknown> | undefined): string[] {
   const steps: string[] = [];
   if (d.source.type === "monitor") {
-    const code = evidence?.statusCode as number | null | undefined;
+    const code = typeof evidence?.statusCode === "number" ? evidence.statusCode : null;
     steps.push("Check whether the URL is reachable right now, and what changed recently (deploys, config, DNS, certificates).");
     if (code && code >= 500) steps.push(`The server answered HTTP ${code}: look at the app's server logs and error tracking around ${when(d.openedAt)}.`);
     else if (code && code >= 400) steps.push(`HTTP ${code} usually means a routing, auth or missing-page problem: check routes, redirects and middleware.`);
     else if (!code) steps.push("There was no HTTP response (timeout, DNS or connection error): check hosting status, DNS records and whether the process is running.");
-    if (evidence?.keywordFound === false) steps.push(`The page loaded but didn't contain "${String(evidence.keyword)}": check what the page renders now.`);
+    if (evidence?.keywordFound === false) steps.push("The page loaded but didn't contain the keyword the monitor looks for (`keyword` under Evidence): check what the page renders now.");
   } else if (d.source.type === "heartbeat") {
     steps.push("A scheduled job missed its check-in or reported a failure: find the job (cron, queue worker, backup script) and read its latest logs.");
     steps.push("Check whether the job still runs, still has the credentials and disk space it needs, and whether something it depends on changed.");
@@ -62,12 +67,16 @@ export function buildBrief(d: Detail, opts: { mcp: boolean }): string {
   }
   lines.push("");
   lines.push("## Summary");
-  lines.push(`- Incident: ${d.title.replace(/\n/g, " ")}`);
   lines.push(`- Status: ${d.status}, severity ${d.severity}`);
-  lines.push(`- Source: ${d.source.type} "${d.source.name}"${d.channel ? ` in #${d.channel}` : ""}`);
+  lines.push(`- Source type: ${d.source.type}`);
   lines.push(`- Opened: ${when(d.openedAt)}${d.alertCount > 1 ? `; fired ${d.alertCount} times, last at ${when(d.lastAlertAt)}` : ""}`);
-  if (d.acknowledgedBy) lines.push(`- Acknowledged by ${d.acknowledgedBy} at ${when(d.acknowledgedAt)}`);
+  if (d.acknowledgedAt) lines.push(`- Acknowledged: ${when(d.acknowledgedAt)}`);
   lines.push(`- Incident id: ${d.id}`);
+  lines.push("");
+  const names = [`Title: ${d.title}`, `Source: ${d.source.name}`];
+  if (d.channel) names.push(`Channel: #${d.channel}`);
+  if (d.acknowledgedBy) names.push(`Acknowledged by: ${d.acknowledgedBy}`);
+  lines.push(fence(names.join("\n")));
   lines.push("");
   if (first?.text) {
     lines.push("## Alert");
