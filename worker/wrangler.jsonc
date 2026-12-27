@@ -35,7 +35,7 @@
   // Notification fan-out runs off the hot path.
   "queues": {
     "producers": [{ "binding": "NOTIFY_QUEUE", "queue": "teamchat-notify" }],
-    "consumers": [{ "queue": "teamchat-notify", "max_batch_size": 50, "max_batch_timeout": 2 }]
+    "consumers": [{ "queue": "teamchat-notify", "max_batch_size": 50, "max_batch_timeout": 2, "max_retries": 5 }]
   },
 
   // Uptime monitors are checked every minute.

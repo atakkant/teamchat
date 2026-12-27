@@ -1,5 +1,6 @@
 import { signValue, verifyValue } from "./auth";
 import { monitorUrlProblem } from "./alerts";
+import { type SendResult, resultOf, send } from "./delivery";
 import { seal, unseal } from "./secrets";
 import type { AlertInfo, Env, NotifyJob, Severity } from "./types";
 import { type WebPushSub, sendWebPush } from "./webpush";
@@ -136,7 +137,7 @@ export interface PhoneAlert {
   openUrl: string | null;
 }
 
-async function sendNtfy(env: Env, c: NtfyConfig, a: PhoneAlert): Promise<void> {
+async function sendNtfy(c: NtfyConfig, a: PhoneAlert): Promise<Response> {
   const priority = a.severity === "critical" ? 5 : a.severity === "warning" ? 4 : 3;
   const body = {
     topic: c.topic,
@@ -147,22 +148,20 @@ async function sendNtfy(env: Env, c: NtfyConfig, a: PhoneAlert): Promise<void> {
     ...(a.openUrl ? { click: a.openUrl } : {}),
     ...(a.ackUrl ? { actions: [{ action: "http", label: "Acknowledge", url: a.ackUrl, method: "POST", clear: true }] } : {}),
   };
-  const res = await fetch(`${c.server}/`, {
+  return send(`${c.server}/`, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...(c.token ? { Authorization: `Bearer ${c.token}` } : {}) },
     body: JSON.stringify(body),
-    redirect: "manual",
   });
-  if (!res.ok) throw new Error(`ntfy answered ${res.status}`);
 }
 
-async function sendTelegram(env: Env, c: TelegramConfig, a: PhoneAlert): Promise<void> {
+async function sendTelegram(env: Env, c: TelegramConfig, a: PhoneAlert): Promise<Response> {
   const text = `${SEVERITY_ICON[a.severity]} ${a.title}\n\n${a.body}`.slice(0, 3500);
   const buttons = [
     ...(a.ackUrl?.startsWith("https://") ? [{ text: "Acknowledge", url: a.ackUrl }] : []),
     ...(a.openUrl?.startsWith("https://") ? [{ text: "Open", url: a.openUrl }] : []),
   ];
-  const res = await fetch(`${telegramBase(env)}/bot${c.botToken}/sendMessage`, {
+  return send(`${telegramBase(env)}/bot${c.botToken}/sendMessage`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -171,9 +170,7 @@ async function sendTelegram(env: Env, c: TelegramConfig, a: PhoneAlert): Promise
       disable_web_page_preview: true,
       ...(buttons.length ? { reply_markup: { inline_keyboard: [buttons] } } : {}),
     }),
-    redirect: "manual",
   });
-  if (!res.ok) throw new Error(`Telegram answered ${res.status}`);
 }
 
 interface RouteRow {
@@ -184,19 +181,36 @@ interface RouteRow {
   min_severity: "critical" | "warning";
 }
 
-export async function sendToRoute(env: Env, route: RouteRow, a: PhoneAlert): Promise<boolean> {
-  try {
-    const raw = await unseal(env, route.config);
-    if (!raw) throw new Error("Its settings can't be read any more (was JWT_SECRET changed?). Remove it and add it again.");
-    if (route.kind === "ntfy") await sendNtfy(env, JSON.parse(raw) as NtfyConfig, a);
-    else await sendTelegram(env, JSON.parse(raw) as TelegramConfig, a);
-    await env.DB.prepare(`UPDATE alert_routes SET last_ok = ?, last_error = NULL WHERE id = ?`).bind(Date.now(), route.id).run();
-    return true;
-  } catch (err) {
-    console.error("Alert route failed", route.kind, String(err));
-    await env.DB.prepare(`UPDATE alert_routes SET last_error = ? WHERE id = ?`).bind(String((err as Error).message ?? err).slice(0, 200), route.id).run();
-    return false;
+export async function sendToRoute(env: Env, route: RouteRow, a: PhoneAlert): Promise<SendResult> {
+  const service = route.kind === "ntfy" ? "ntfy" : "Telegram";
+  let result: SendResult;
+  let error: string | null = null;
+  const raw = await unseal(env, route.config);
+  if (!raw) {
+    result = "permanent";
+    error = "Its settings can't be read any more (was JWT_SECRET changed?). Remove it and add it again.";
+  } else {
+    try {
+      const config = JSON.parse(raw) as NtfyConfig | TelegramConfig;
+      const res = await (route.kind === "ntfy" ? sendNtfy(config as NtfyConfig, a) : sendTelegram(env, config as TelegramConfig, a));
+      result = resultOf(res.status);
+      if (result !== "ok") error = `${service} answered ${res.status}`;
+    } catch (err) {
+      console.error("Alert route failed", route.kind, String(err));
+      result = "temporary";
+      error = `${service} couldn't be reached`;
+    }
   }
+  if (error) console.error("Alert route failed", route.id, error);
+  // Only for the list in the app: failing to write it says nothing about the send.
+  try {
+    await env.DB.prepare(`UPDATE alert_routes SET last_ok = COALESCE(?, last_ok), last_error = ? WHERE id = ?`)
+      .bind(error ? null : Date.now(), error, route.id)
+      .run();
+  } catch (err) {
+    console.error("Couldn't record a route's result", err);
+  }
+  return result;
 }
 
 export async function sealRouteConfig(env: Env, config: NtfyConfig | TelegramConfig) {
@@ -223,77 +237,82 @@ async function inBatches<T>(env: Env, userIds: string[], sql: (ph: string) => st
   return out;
 }
 
-/**
- * Sends one notification to these people's browsers and alert routes. Never throws: the Expo push
- * is what the queue retries, and these shouldn't be sent twice when it is.
- */
-export async function deliverPhone(
-  env: Env,
-  job: NotifyJob,
-  userIds: string[],
-  push: { title: string; body: string },
-): Promise<void> {
-  try {
-    const alert = job.message.alert;
-    const urgent = alert && (alert.severity === "critical" || alert.severity === "warning");
-    const origin = await serverOrigin(env);
-    const ws = await env.DB.prepare(`SELECT workspace_id FROM channels WHERE id = ?`).bind(job.channelId).first<{ workspace_id: string }>();
-    const openUrl = origin ? `${origin}/#open=${ws?.workspace_id ?? ""}:${job.channelId}` : null;
+type Browser = WebPushSub & { user_id: string };
 
-    const subs = await inBatches<WebPushSub & { user_id: string }>(
+export interface PhoneDestinations {
+  browsers: Browser[];
+  routes: RouteRow[];
+  origin: string | null;
+  workspaceId: string;
+}
+
+/** These people's browsers and the alert routes that want this message. Throws if D1 can't be read. */
+export async function phoneDestinations(env: Env, job: NotifyJob, userIds: string[]): Promise<PhoneDestinations> {
+  const alert = job.message.alert;
+  const [origin, channel, browsers, routes] = await Promise.all([
+    serverOrigin(env),
+    env.DB.prepare(`SELECT workspace_id FROM channels WHERE id = ?`).bind(job.channelId).first<{ workspace_id: string }>(),
+    inBatches<Browser>(
       env,
       userIds,
       (ph) => `SELECT w.endpoint, w.p256dh, w.auth, w.user_id FROM web_push_subscriptions w LEFT JOIN sessions s ON s.id = w.session_id
                WHERE w.user_id IN (${ph}) AND (w.session_id IS NULL OR (s.revoked_at IS NULL AND s.expires_at > ?))`,
       [Date.now()],
-    );
-    const routes = alert
-      ? await inBatches<RouteRow>(env, userIds, (ph) => `SELECT id, user_id, kind, config, min_severity FROM alert_routes WHERE user_id IN (${ph})`)
-      : [];
+    ),
+    alert ? inBatches<RouteRow>(env, userIds, (ph) => `SELECT id, user_id, kind, config, min_severity FROM alert_routes WHERE user_id IN (${ph})`) : [],
+  ]);
+  return { origin, workspaceId: channel?.workspace_id ?? "", browsers, routes: routes.filter((r) => routeWants(r.min_severity, alert!)) };
+}
 
-    const tokens = new Map<string, string>();
-    const tokenFor = async (userId: string) => {
-      if (!urgent) return null;
-      if (!tokens.has(userId)) tokens.set(userId, await ackToken(env, job.channelId, job.message.id, userId));
-      return tokens.get(userId)!;
-    };
+/** Sends one notification to them. Never throws; returns the endpoints and route ids worth trying again. */
+export async function deliverPhone(env: Env, job: NotifyJob, to: PhoneDestinations, push: { title: string; body: string }): Promise<string[]> {
+  const alert = job.message.alert;
+  const urgent = alert?.severity === "critical" || alert?.severity === "warning";
+  const open = `/#open=${to.workspaceId}:${job.channelId}`;
+  const again: string[] = [];
+  const gone: string[] = [];
 
-    const gone: string[] = [];
-    await Promise.all([
-      ...subs.map(async (s) => {
-        const t = await tokenFor(s.user_id);
-        const result = await sendWebPush(
+  const tokens = new Map<string, Promise<string>>();
+  const tokenFor = async (userId: string) => {
+    if (!urgent) return null;
+    if (!tokens.has(userId)) tokens.set(userId, ackToken(env, job.channelId, job.message.id, userId));
+    return tokens.get(userId)!;
+  };
+  const attempt = async (id: string, go: () => Promise<SendResult>) => {
+    const result = await go().catch((err): SendResult => (console.error("Phone delivery failed", err), "temporary"));
+    if (result === "temporary") again.push(id);
+    if (result === "gone") gone.push(id);
+  };
+
+  await Promise.all([
+    ...to.browsers.map((b) =>
+      attempt(b.endpoint, async () =>
+        sendWebPush(
           env,
-          s,
-          {
-            title: push.title,
-            body: push.body,
-            tag: job.message.id,
-            severity: alert?.severity ?? null,
-            url: `/#open=${ws?.workspace_id ?? ""}:${job.channelId}`,
-            ackToken: t,
-          },
+          b,
+          { title: push.title, body: push.body, tag: job.message.id, severity: alert?.severity ?? null, url: open, ackToken: await tokenFor(b.user_id) },
           { urgency: alert?.severity === "critical" || job.channelKind === "dm" ? "high" : "normal", topic: job.message.id.replace(/-/g, "").slice(0, 32) },
-        );
-        if (result === "gone") gone.push(s.endpoint);
+        ),
+      ),
+    ),
+    ...to.routes.map((r) =>
+      attempt(r.id, async () => {
+        const t = await tokenFor(r.user_id);
+        return sendToRoute(env, r, {
+          severity: alert!.severity,
+          title: push.title.replace(/^(Reminder \d+: )?\S+ /, "$1"), // the route adds its own icon
+          body: push.body,
+          ackUrl: t && to.origin ? `${to.origin}/api/push/ack?t=${encodeURIComponent(t)}` : null,
+          openUrl: to.origin ? to.origin + open : null,
+        });
       }),
-      ...routes
-        .filter((r) => routeWants(r.min_severity, alert!))
-        .map(async (r) => {
-          const t = await tokenFor(r.user_id);
-          await sendToRoute(env, r, {
-            severity: alert!.severity,
-            title: push.title.replace(/^(Reminder \d+: )?\S+ /, "$1"), // the route adds its own icon
-            body: push.body,
-            ackUrl: t && origin ? `${origin}/api/push/ack?t=${encodeURIComponent(t)}` : null,
-            openUrl,
-          });
-        }),
-    ]);
-    if (gone.length) {
-      await env.DB.prepare(`DELETE FROM web_push_subscriptions WHERE endpoint IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(gone)).run();
-    }
-  } catch (err) {
-    console.error("Phone delivery failed", err);
+    ),
+  ]);
+  if (gone.length) {
+    await env.DB.prepare(`DELETE FROM web_push_subscriptions WHERE endpoint IN (SELECT value FROM json_each(?))`)
+      .bind(JSON.stringify(gone))
+      .run()
+      .catch((err) => console.error("Couldn't remove expired subscriptions", err));
   }
+  return again;
 }

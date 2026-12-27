@@ -1,7 +1,8 @@
 import { MAX_REMINDERS, REMIND_EVERY_MS } from "./alert-timing";
-import { deliverPhone } from "./phone";
+import { RETRY_DELAYS_SECONDS, resultOf, send } from "./delivery";
+import { deliverPhone, phoneDestinations } from "./phone";
 import { runTriage } from "./triage";
-import type { Env, NotifyJob, Severity, TriageQueueJob } from "./types";
+import type { Env, NotifyJob, QueueJob, RetryJob, Severity } from "./types";
 
 const EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send";
 
@@ -101,104 +102,146 @@ async function pushTokensFor(env: Env, userIds: string[]): Promise<{ token: stri
   return tokens;
 }
 
-/**
- * Sends in chunks of 100 (Expo's limit). Throws, so the job is retried, only if nothing was sent:
- * retrying after a partial failure would push the same message twice to the people already reached.
- */
-async function sendExpoPushes(env: Env, messages: ExpoPushMessage[]): Promise<void> {
-  let sent = 0;
-  let lastError: unknown = null;
-  for (let i = 0; i < messages.length; i += 100) {
-    const chunk = messages.slice(i, i + 100);
-    try {
-      await sendExpoChunk(env, chunk);
-      sent++;
-    } catch (err) {
-      lastError = err;
-      console.error("Expo push chunk failed", err);
-    }
-  }
-  if (!sent && lastError) throw lastError;
+/** Sends in chunks of 100 (Expo's limit). Never throws; returns the tokens worth trying again. */
+async function sendExpoPushes(env: Env, messages: ExpoPushMessage[]): Promise<string[]> {
+  const again: string[] = [];
+  for (let i = 0; i < messages.length; i += 100) again.push(...(await sendExpoChunk(env, messages.slice(i, i + 100))));
+  return again;
 }
 
-async function sendExpoChunk(env: Env, chunk: ExpoPushMessage[]): Promise<void> {
-  const res = await fetch(EXPO_PUSH_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify(chunk),
-  });
-  if (!res.ok) throw new Error(`Expo push failed: ${res.status} ${await res.text()}`);
+async function sendExpoChunk(env: Env, chunk: ExpoPushMessage[]): Promise<string[]> {
+  const tokens = chunk.map((m) => m.to);
+  let res: Response;
+  try {
+    res = await send(EXPO_PUSH_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(chunk),
+    });
+  } catch (err) {
+    console.error("Expo push failed", err);
+    return tokens;
+  }
+  const result = resultOf(res.status);
+  if (result !== "ok") {
+    console.error("Expo push failed", res.status, (await res.text().catch(() => "")).slice(0, 500));
+    return result === "temporary" ? tokens : [];
+  }
+
+  // Expo took the request; each ticket says whether it took that phone's push.
+  const answer = (await res.json().catch(() => null)) as { data?: { status: "ok" | "error"; details?: { error?: string } }[] } | null;
+  const failed = (answer?.data ?? []).flatMap((ticket, i) => (ticket.status === "error" && tokens[i] ? [{ token: tokens[i], ticket }] : []));
+  for (const { token, ticket } of failed) console.error("Expo push error", token.slice(0, 30), JSON.stringify(ticket));
+  const having = (error: string) => failed.filter((f) => f.ticket.details?.error === error).map((f) => f.token);
 
   // Remove tokens for uninstalled apps so we stop sending to them.
-  const { data } = (await res.json()) as {
-    data: { status: "ok" | "error"; details?: { error?: string } }[];
-  };
-  data.forEach((ticket, idx) => {
-    if (ticket.status === "error") console.error("Expo push error", chunk[idx].to.slice(0, 30), JSON.stringify(ticket));
-  });
-  const dead = data
-    .map((ticket, idx) => (ticket.details?.error === "DeviceNotRegistered" ? chunk[idx].to : null))
-    .filter((t): t is string => t !== null);
+  const dead = having("DeviceNotRegistered");
   if (dead.length) {
     await env.DB.prepare(`DELETE FROM push_tokens WHERE token IN (${dead.map(() => "?").join(",")})`)
       .bind(...dead)
-      .run();
+      .run()
+      .catch((err) => console.error("Couldn't remove dead push tokens", err));
+  }
+  return having("MessageRateExceeded");
+}
+
+function pushFor(job: NotifyJob): Omit<ExpoPushMessage, "to"> {
+  const alert = job.message.alert;
+  if (alert) {
+    const urgent = alert.severity === "critical" || alert.severity === "warning";
+    const prefix = job.reminder ? `Reminder ${job.reminder}: ` : "";
+    return {
+      title: `${prefix}${SEVERITY_ICON[alert.severity]} ${alert.title}`.slice(0, 200),
+      body: (job.message.text || `#${job.channelName} · ${alert.source}`).slice(0, 240),
+      sound: "default",
+      channelId: urgent ? "alerts" : "messages",
+      priority: urgent ? "high" : "default",
+      interruptionLevel: alert.severity === "critical" ? "time-sensitive" : "active",
+      categoryId: urgent ? "alert" : undefined,
+      data: { channelId: job.channelId, messageId: job.message.id, severity: alert.severity },
+    };
+  }
+  return {
+    title: job.channelKind === "dm" ? job.message.userName : `#${job.channelName}`,
+    body: (job.channelKind === "dm"
+      ? job.message.text || "Sent a file"
+      : `${job.message.userName}: ${job.message.text || "sent a file"}`
+    ).slice(0, 180),
+    sound: "default",
+    channelId: "messages",
+    data: { channelId: job.channelId, messageId: job.message.id },
+  };
+}
+
+/** Whether an alert that couldn't be delivered still needs to be: not once someone has the incident or it's over. */
+async function stillNeeded(env: Env, job: NotifyJob): Promise<boolean> {
+  const alert = job.message.alert;
+  if (!alert?.incidentId || (alert.severity !== "critical" && alert.severity !== "warning")) return true;
+  const incident = await env.DB.prepare(`SELECT status FROM incidents WHERE id = ?`).bind(alert.incidentId).first<{ status: string }>();
+  return incident?.status === "open";
+}
+
+/**
+ * Sends a notification to everyone's phones, browsers and routes, or, for a retry, to the ones that
+ * couldn't be reached before. Destinations are looked up again, so a retry doesn't go to someone who
+ * has left the channel or signed out. Throws only before anything is sent, so the job can be repeated.
+ */
+async function deliver(env: Env, job: NotifyJob, retry?: RetryJob): Promise<void> {
+  if (retry && !(await stillNeeded(env, job))) return;
+  const userIds = await recipientsFor(env, job);
+  if (!userIds.length) return;
+  const [tokens, phone] = await Promise.all([pushTokensFor(env, userIds), phoneDestinations(env, job, userIds)]);
+  const only = retry && new Set(retry.only);
+  const wanted = (id: string) => !only || only.has(id);
+
+  const push = pushFor(job);
+  const again = (
+    await Promise.all([
+      deliverPhone(env, job, { ...phone, browsers: phone.browsers.filter((b) => wanted(b.endpoint)), routes: phone.routes.filter((r) => wanted(r.id)) }, push),
+      sendExpoPushes(env, tokens.filter((t) => wanted(t.token)).map((t) => ({ to: t.token, ...push }))),
+    ])
+  ).flat();
+  if (again.length) await retryLater(env, job, again, (retry?.attempt ?? 0) + 1);
+}
+
+/** Queues the destinations that failed for another try. Never throws: that would send to all the others again. */
+async function retryLater(env: Env, job: NotifyJob, only: string[], attempt: number): Promise<void> {
+  const delaySeconds = RETRY_DELAYS_SECONDS[attempt - 1];
+  if (!delaySeconds) {
+    console.error(`Gave up on ${only.length} destination(s) of message ${job.message.id}`);
+    return;
+  }
+  for (let i = 0; i < only.length; i += 100) {
+    const body: RetryJob = { kind: "retry", job, only: only.slice(i, i + 100), attempt };
+    for (let tries = 1; ; tries++) {
+      try {
+        await env.NOTIFY_QUEUE.send(body, { delaySeconds });
+        break;
+      } catch (err) {
+        console.error("Couldn't queue a retry", err);
+        if (tries === 3) break;
+        await new Promise((r) => setTimeout(r, 200 * tries));
+      }
+    }
   }
 }
 
-export async function handleNotifyBatch(batch: MessageBatch<NotifyJob | TriageQueueJob>, env: Env): Promise<void> {
-  for (const msg of batch.messages) {
-    if (msg.body.kind === "triage") {
-      await runTriage(env, msg.body.incidentId); // never throws; a failed triage isn't retried
+export async function handleNotifyBatch(batch: MessageBatch<QueueJob>, env: Env): Promise<void> {
+  // New notifications first: a retry may wait for a service that's down, and a triage for the AI.
+  const rank = (j: QueueJob) => (j.kind === "triage" ? 2 : j.kind === "retry" ? 1 : 0);
+  for (const msg of [...batch.messages].sort((a, b) => rank(a.body) - rank(b.body))) {
+    const body = msg.body;
+    if (body.kind === "triage") {
+      await runTriage(env, body.incidentId); // never throws; a failed triage isn't retried
       msg.ack();
       continue;
     }
-    const job = msg.body;
     try {
-      const userIds = await recipientsFor(env, job);
-      if (!userIds.length) {
-        msg.ack();
-        continue;
-      }
-
-      const tokens = await pushTokensFor(env, userIds);
-
-      const alert = job.message.alert;
-      let push: Omit<ExpoPushMessage, "to">;
-      if (alert) {
-        const urgent = alert.severity === "critical" || alert.severity === "warning";
-        const prefix = job.reminder ? `Reminder ${job.reminder}: ` : "";
-        push = {
-          title: `${prefix}${SEVERITY_ICON[alert.severity]} ${alert.title}`.slice(0, 200),
-          body: (job.message.text || `#${job.channelName} · ${alert.source}`).slice(0, 240),
-          sound: "default",
-          channelId: urgent ? "alerts" : "messages",
-          priority: urgent ? "high" : "default",
-          interruptionLevel: alert.severity === "critical" ? "time-sensitive" : "active",
-          categoryId: urgent ? "alert" : undefined,
-          data: { channelId: job.channelId, messageId: job.message.id, severity: alert.severity },
-        };
-      } else {
-        push = {
-          title: job.channelKind === "dm" ? job.message.userName : `#${job.channelName}`,
-          body: (job.channelKind === "dm"
-            ? job.message.text || "Sent a file"
-            : `${job.message.userName}: ${job.message.text || "sent a file"}`
-          ).slice(0, 180),
-          sound: "default",
-          channelId: "messages",
-          data: { channelId: job.channelId, messageId: job.message.id },
-        };
-      }
-
-      // Browsers (web push) and ntfy/Telegram routes: only on the first attempt, so a retried Expo
-      // push doesn't send these twice.
-      if (msg.attempts <= 1) await deliverPhone(env, job, userIds, push);
-      await sendExpoPushes(env, tokens.map((t) => ({ to: t.token, ...push })));
+      await (body.kind === "retry" ? deliver(env, body.job, body) : deliver(env, body));
       msg.ack();
     } catch (err) {
       console.error("Notification failed, will retry", err);
-      msg.retry({ delaySeconds: 10 });
+      msg.retry({ delaySeconds: RETRY_DELAYS_SECONDS[Math.min(msg.attempts, RETRY_DELAYS_SECONDS.length) - 1] });
     }
   }
 }
@@ -209,7 +252,7 @@ export async function handleNotifyBatch(batch: MessageBatch<NotifyJob | TriageQu
  */
 export async function runReminders(env: Env, now = Date.now()): Promise<void> {
   const { results } = await env.DB.prepare(
-    `SELECT p.message_id, p.channel_id, p.source_id, p.alert_key, p.title, p.text, p.source_name, p.created_at, p.repeats,
+    `SELECT p.message_id, p.channel_id, p.source_id, p.alert_key, p.title, p.text, p.source_name, p.created_at, p.repeats, p.incident_id,
             c.name AS channel_name, c.kind AS channel_kind
      FROM (
        SELECT p.*, ROW_NUMBER() OVER (PARTITION BY c.workspace_id ORDER BY p.created_at) AS turn
@@ -229,6 +272,7 @@ export async function runReminders(env: Env, now = Date.now()): Promise<void> {
       source_name: string;
       created_at: number;
       repeats: number;
+      incident_id: string | null;
       channel_name: string;
       channel_kind: NotifyJob["channelKind"];
     }>();
@@ -248,7 +292,7 @@ export async function runReminders(env: Env, now = Date.now()): Promise<void> {
         userName: p.source_name,
         text: `Not acknowledged yet. ${p.text}`.trim(),
         attachment: null,
-        alert: { severity: "critical", title: p.title, source: p.source_name, key: p.alert_key },
+        alert: { severity: "critical", title: p.title, source: p.source_name, key: p.alert_key, incidentId: p.incident_id },
         createdAt: p.created_at,
       },
     };

@@ -1,3 +1,4 @@
+import { type SendResult, resultOf, send } from "./delivery";
 import { b64url, fromB64url, seal, unseal } from "./secrets";
 import type { Env } from "./types";
 
@@ -119,9 +120,15 @@ export async function sendWebPush(
   sub: WebPushSub,
   payload: unknown,
   opts: { urgency?: "high" | "normal"; ttl?: number; topic?: string } = {},
-): Promise<"ok" | "gone" | "error"> {
+): Promise<SendResult> {
   if (endpointProblem(env, sub.endpoint)) return "gone";
-  const body = await encryptPayload(sub.p256dh, sub.auth, JSON.stringify(payload));
+  let body: Uint8Array;
+  try {
+    body = await encryptPayload(sub.p256dh, sub.auth, JSON.stringify(payload));
+  } catch (err) {
+    console.error("Web push failed: the subscription's keys aren't valid", err);
+    return "permanent";
+  }
   const headers: Record<string, string> = {
     Authorization: await vapidHeader(env, sub.endpoint),
     "Content-Encoding": "aes128gcm",
@@ -131,15 +138,13 @@ export async function sendWebPush(
   };
   if (opts.topic) headers.Topic = opts.topic.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 32);
   try {
-    const res = await fetch(sub.endpoint, { method: "POST", headers, body, redirect: "manual" });
+    const res = await send(sub.endpoint, { method: "POST", headers, body });
     if (res.status === 404 || res.status === 410) return "gone";
-    if (!res.ok) {
-      console.error("Web push failed", new URL(sub.endpoint).hostname, res.status, (await res.text()).slice(0, 200));
-      return "error";
-    }
-    return "ok";
+    const result = resultOf(res.status);
+    if (result !== "ok") console.error("Web push failed", new URL(sub.endpoint).hostname, res.status, (await res.text().catch(() => "")).slice(0, 200));
+    return result;
   } catch (err) {
     console.error("Web push failed", err);
-    return "error";
+    return "temporary";
   }
 }
