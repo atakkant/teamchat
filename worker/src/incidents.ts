@@ -1,5 +1,5 @@
 import { MAX_REMINDERS, alertTiming } from "./alert-timing";
-import { redact, redactPayload } from "./redact";
+import { cut, redact, redactPayload, redactValue } from "./redact";
 import type { AlertInfo, ChatMessage, Env, Severity } from "./types";
 
 /**
@@ -162,11 +162,11 @@ function eventData(messageId: string | null, ctx: AlertContext) {
   return {
     messageId,
     payload: ctx.payload ? redactPayload(ctx.payload) : undefined,
-    evidence: ctx.evidence ? JSON.parse(redact(JSON.stringify(ctx.evidence))) : undefined,
+    evidence: ctx.evidence ? redactValue(ctx.evidence) : undefined,
   };
 }
 
-const eventText = (alert: AlertInfo, text: string) => `${alert.title}${text ? `\n${redact(text)}` : ""}`;
+const eventText = (alert: AlertInfo, text: string) => redact(cut(text ? `${alert.title}\n${text}` : alert.title, 2 * MAX_TEXT));
 
 /** Called after an incident opens (set by the AI triage milestone; a no-op until then). */
 export type OnIncidentOpened = (env: Env, incident: IncidentRow) => Promise<void>;
