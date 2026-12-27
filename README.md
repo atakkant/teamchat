@@ -126,7 +126,7 @@ Each incident keeps a **timeline**: alerts, repeats, acknowledgements, updates f
 ```bash
 curl -X POST 'https://YOUR-WORKER/api/hooks/<token>' \
   -H 'Content-Type: application/json' \
-  -d '{"title":"Checkout API errors","text":"5xx rate above 5%","severity":"critical"}'
+  -d '{"title":"Checkout API errors","text":"5xx rate above 5%","severity":"critical","key":"checkout-5xx"}'
 ```
 
 | Field | Notes |
@@ -134,6 +134,7 @@ curl -X POST 'https://YOUR-WORKER/api/hooks/<token>' \
 | `title` | Shown as the notification title (also accepts `subject`, `summary`) |
 | `text` | Details (also `message`, `description`) |
 | `severity` | `critical` / `warning` / `info` / `resolved`. Common synonyms work too: `error`, `fatal`, `warn`, `ok` |
+| `key` | Optional, up to 200 characters. Names the problem (also `dedup_key`, `fingerprint`, `groupKey`): alerts with the same key are one incident, whatever their titles say, and `resolved` with that key closes only it. Without a key, critical and warning alerts are grouped by title, and `resolved` closes every open incident from the webhook |
 
 A `200` answer means the alert is in the channel (or was counted into its open incident) and its notifications are queued. If TeamChat can't post it, it answers `503`: send it again. For critical and warning alerts a retry never posts the message twice, so it's safe to retry on any 5xx answer or timeout (`curl --retry 3`). Monitors and heartbeats try again by themselves every minute.
 
@@ -146,7 +147,12 @@ process.on("uncaughtException", async (err) => {
   await fetch(process.env.ALERT_WEBHOOK_URL, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ title: `Crash in ${process.env.SERVICE_NAME}`, text: err.stack, severity: "critical" }),
+    body: JSON.stringify({
+      title: `Crash in ${process.env.SERVICE_NAME}`,
+      text: err.stack,
+      severity: "critical",
+      key: `crash:${process.env.SERVICE_NAME}:${err.name}`, // the same crash again joins the open incident
+    }),
   });
   process.exit(1);
 });
