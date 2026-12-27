@@ -14,6 +14,7 @@ const fromB64url = (s) => new Uint8Array(Buffer.from(s, "base64url"));
 
 let w, owner, ch, hookUrl, sink, sinkOrigin, ua, uaPublic, authSecret;
 const got = []; // requests the sink received
+const down = new Set(); // URLs that answer 503
 const BOT = `123456789:${"A".repeat(35)}`;
 
 async function until(fn, ms = 15_000) {
@@ -63,6 +64,7 @@ before(async () => {
     req.on("end", () => {
       const body = Buffer.concat(chunks);
       got.push({ method: req.method, url: req.url, headers: req.headers, body });
+      if (down.has(req.url)) return res.writeHead(503).end();
       if (req.url.startsWith("/push/gone")) return res.writeHead(410).end();
       if (req.url.endsWith("/getUpdates?limit=50")) {
         res.writeHead(200, { "Content-Type": "application/json" });
@@ -216,6 +218,28 @@ describe("reminders and routing rules", () => {
     await sleep(500);
     assert.ok(!got.some((r) => r.url === "/" || r.url.includes("/sendMessage")));
     assert.equal((await decryptPush(got.find((r) => r.url === "/push/abc").body)).ackToken, null);
+  });
+
+  test("an agent's update reaches routes; one that's down for a moment gets it later, the others don't get it twice", async () => {
+    const { secret } = await w.api("/api/workspaces/default/tokens", { token: owner.token, json: { name: "Claude", scopes: ["incidents:read", "incidents:write"], channelIds: [ch] } });
+    const [{ id }] = w.sql(`SELECT id FROM incidents WHERE title = 'Disk 85%'`);
+    got.length = 0;
+    down.add("/");
+    const res = await fetch(`${w.base}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${secret}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "post_incident_update", arguments: { incident_id: id, text: "Old logs fill the disk" } } }),
+    });
+    const answer = await res.json();
+    assert.ok(answer.result && !answer.result.isError, JSON.stringify(answer));
+    await until(() => got.some((r) => r.url === "/") && got.some((r) => r.url === "/push/abc"));
+    down.clear();
+    await until(() => got.filter((r) => r.url === "/").length === 2, 30_000); // after 10 seconds
+    const retried = JSON.parse(got.filter((r) => r.url === "/")[1].body);
+    assert.equal(retried.priority, 3);
+    assert.match(retried.message, /Old logs fill the disk/);
+    assert.equal(retried.actions, undefined);
+    assert.equal(got.filter((r) => r.url === "/push/abc").length, 1);
   });
 
   test("expired subscriptions are removed; the test button reports what was sent", async () => {

@@ -2,7 +2,7 @@ export interface Env {
   DB: D1Database;
   FILES: R2Bucket;
   CHANNEL: DurableObjectNamespace;
-  NOTIFY_QUEUE: Queue<NotifyJob | TriageQueueJob>;
+  NOTIFY_QUEUE: Queue<QueueJob>;
   ASSETS: Fetcher;
   JWT_SECRET: string;
   SETUP_TOKEN?: string; // optional: the code the first account must sign up with
@@ -87,6 +87,18 @@ export interface NotifyJob {
   /** Set when the cron re-sends an unacknowledged critical alert (1, 2, ...). */
   reminder?: number;
 }
+
+/** Queued for the destinations of a notification that couldn't be reached; the others already have it. */
+export interface RetryJob {
+  kind: "retry";
+  job: NotifyJob;
+  /** Expo push tokens, web push endpoints and alert route ids. */
+  only: string[];
+  /** 1 for the first retry. */
+  attempt: number;
+}
+
+export type QueueJob = NotifyJob | RetryJob | TriageQueueJob;
 
 /** Frames sent from server to clients over the channel WebSocket. */
 export type ServerFrame =

@@ -51,7 +51,7 @@ import {
 import { endpointProblem, sendWebPush, vapidKeys } from "./webpush";
 
 registerTriage();
-import type { Attachment, Env, NotifyJob } from "./types";
+import type { Attachment, Env, QueueJob } from "./types";
 
 export { ChannelRoom } from "./channel";
 
@@ -893,7 +893,7 @@ async function route(req: Request, env: Env): Promise<Response> {
     const gone = subs.filter((_, i) => web[i] === "gone").map((s) => s.endpoint);
     if (gone.length) await env.DB.prepare(`DELETE FROM web_push_subscriptions WHERE endpoint IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(gone)).run();
     const routed = await Promise.all(routes.map((r) => sendToRoute(env, r, { severity: "critical", title, body: text, ackUrl: null, openUrl: url.origin })));
-    return json({ webPush: { sent: web.filter((r) => r === "ok").length, failed: web.filter((r) => r !== "ok").length }, routes: { sent: routed.filter(Boolean).length, failed: routed.filter((r) => !r).length } });
+    return json({ webPush: { sent: web.filter((r) => r === "ok").length, failed: web.filter((r) => r !== "ok").length }, routes: { sent: routed.filter((r) => r === "ok").length, failed: routed.filter((r) => r !== "ok").length } });
   }
   if (path === "/api/routes" && method === "GET") {
     const { results } = await env.DB.prepare(
@@ -1623,7 +1623,7 @@ export default {
     return out;
   },
 
-  async queue(batch: MessageBatch<NotifyJob>, env: Env): Promise<void> {
+  async queue(batch: MessageBatch<QueueJob>, env: Env): Promise<void> {
     await handleNotifyBatch(batch, env);
   },
 
@@ -1632,4 +1632,4 @@ export default {
     // Each on its own: one failing must not cut the others short.
     ctx.waitUntil(Promise.all(Object.entries(jobs).map(([name, job]) => job(env).catch((err) => console.error(`${name} failed`, err)))));
   },
-} satisfies ExportedHandler<Env, NotifyJob>;
+} satisfies ExportedHandler<Env, QueueJob>;
