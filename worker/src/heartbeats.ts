@@ -93,7 +93,9 @@ export async function checkHeartbeats(env: Env, now = Date.now()): Promise<void>
     .bind(now)
     .all<HeartbeatRow>();
 
-  for (const h of results) {
+  // If an alert can't be posted, its heartbeat stays overdue and the next run tries again. One
+  // failing doesn't stop the others.
+  const one = async (h: HeartbeatRow) => {
     const text = h.last_ping
       ? `Expected a check-in every ${every(h.period_sec)}. The last one was ${formatDuration(now - h.last_ping)} ago.`
       : `It was set up ${formatDuration(now - h.created_at)} ago and has never checked in. Is the job calling its URL?`;
@@ -106,5 +108,6 @@ export async function checkHeartbeats(env: Env, now = Date.now()): Promise<void>
       { evidence: { heartbeat: h.name, periodSec: h.period_sec, graceSec: h.grace_sec, lastPing: h.last_ping } },
     );
     await env.DB.prepare(`UPDATE heartbeats SET status = 'late', last_change = ? WHERE id = ?`).bind(now, h.id).run();
-  }
+  };
+  for (const h of results) await one(h).catch((err) => console.error(`Heartbeat ${h.id} failed, will try again`, err));
 }

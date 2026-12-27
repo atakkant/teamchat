@@ -283,60 +283,61 @@ export async function runMonitors(env: Env, check = checkUrl): Promise<void> {
     .bind(MAX_MONITORS_PER_RUN)
     .all<MonitorRow>();
 
-  await Promise.all(
-    results.map(async (m) => {
-      const r = await check(m.url, m.keyword, m.server_host);
-      const now = Date.now();
-      let status = m.status;
-      let failCount = r.ok ? 0 : m.fail_count + 1;
-      let changed = false;
+  // If an alert can't be posted, its monitor's row isn't updated, so the next run finds the same
+  // change and tries again. One monitor failing doesn't stop the others.
+  const one = async (m: MonitorRow) => {
+    const r = await check(m.url, m.keyword, m.server_host);
+    const now = Date.now();
+    let status = m.status;
+    let failCount = r.ok ? 0 : m.fail_count + 1;
+    let changed = false;
 
-      if (r.ok && m.status !== "up") {
-        status = "up";
-        changed = true;
-        if (m.status === "down") {
-          const downFor = m.last_change ? ` after ${formatDuration(now - m.last_change)}` : "";
-          await postAlert(
-            env,
-            m.channel_id,
-            { id: `monitor:${m.id}`, name: "Uptime monitor" },
-            { severity: "resolved", title: `${m.name} is back up`, source: m.name },
-            `${m.url} is responding again${downFor} (${r.latency} ms).`,
-          );
-        }
-      } else if (!r.ok && m.status !== "down" && failCount >= FAILURES_BEFORE_DOWN) {
-        status = "down";
-        changed = true;
+    if (r.ok && m.status !== "up") {
+      status = "up";
+      changed = true;
+      if (m.status === "down") {
+        const downFor = m.last_change ? ` after ${formatDuration(now - m.last_change)}` : "";
         await postAlert(
           env,
           m.channel_id,
           { id: `monitor:${m.id}`, name: "Uptime monitor" },
-          { severity: "critical", title: `${m.name} is DOWN`, source: m.name },
-          `${m.url}\n${r.error} (failed ${failCount} checks in a row)`,
-          {
-            evidence: {
-              monitor: m.name,
-              url: m.url,
-              finalUrl: r.finalUrl ?? null,
-              statusCode: r.statusCode ?? null,
-              error: r.error,
-              latencyMs: r.latency,
-              keyword: m.keyword,
-              keywordFound: r.keywordFound ?? null,
-              responseSnippet: r.snippet ?? null,
-              failedChecksInARow: failCount,
-            },
-          },
+          { severity: "resolved", title: `${m.name} is back up`, source: m.name },
+          `${m.url} is responding again${downFor} (${r.latency} ms).`,
         );
       }
+    } else if (!r.ok && m.status !== "down" && failCount >= FAILURES_BEFORE_DOWN) {
+      status = "down";
+      changed = true;
+      await postAlert(
+        env,
+        m.channel_id,
+        { id: `monitor:${m.id}`, name: "Uptime monitor" },
+        { severity: "critical", title: `${m.name} is DOWN`, source: m.name },
+        `${m.url}\n${r.error} (failed ${failCount} checks in a row)`,
+        {
+          evidence: {
+            monitor: m.name,
+            url: m.url,
+            finalUrl: r.finalUrl ?? null,
+            statusCode: r.statusCode ?? null,
+            error: r.error,
+            latencyMs: r.latency,
+            keyword: m.keyword,
+            keywordFound: r.keywordFound ?? null,
+            responseSnippet: r.snippet ?? null,
+            failedChecksInARow: failCount,
+          },
+        },
+      );
+    }
 
-      await env.DB.prepare(
-        `UPDATE monitors SET status = ?, fail_count = ?, last_checked = ?, last_error = ?, last_latency = ?,
-           last_change = CASE WHEN ? THEN ? ELSE last_change END
-         WHERE id = ?`,
-      )
-        .bind(status, failCount, now, r.error, r.latency, changed ? 1 : 0, now, m.id)
-        .run();
-    }),
-  );
+    await env.DB.prepare(
+      `UPDATE monitors SET status = ?, fail_count = ?, last_checked = ?, last_error = ?, last_latency = ?,
+         last_change = CASE WHEN ? THEN ? ELSE last_change END
+       WHERE id = ?`,
+    )
+      .bind(status, failCount, now, r.error, r.latency, changed ? 1 : 0, now, m.id)
+      .run();
+  };
+  await Promise.all(results.map((m) => one(m).catch((err) => console.error(`Monitor ${m.id} failed, will try again`, err))));
 }

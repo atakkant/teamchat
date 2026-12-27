@@ -135,6 +135,8 @@ curl -X POST 'https://YOUR-WORKER/api/hooks/<token>' \
 | `text` | Details (also `message`, `description`) |
 | `severity` | `critical` / `warning` / `info` / `resolved`. Common synonyms work too: `error`, `fatal`, `warn`, `ok` |
 
+A `200` answer means the alert is in the channel (or was counted into its open incident) and its notifications are queued. If TeamChat can't post it, it answers `503`: send it again. For critical and warning alerts a retry never posts the message twice, so it's safe to retry on any 5xx answer or timeout (`curl --retry 3`). Monitors and heartbeats try again by themselves every minute.
+
 A plain-text body works too and arrives as an `info` alert. Grafana, Alertmanager and Sentry payloads are recognised automatically (see [more alert sources](#more-alert-sources-grafana-alertmanager-and-the-linux-server-agent)). Messages from webhooks never trigger chat AI replies.
 
 Sending an alert from your own app's error handler, for example in Node.js:

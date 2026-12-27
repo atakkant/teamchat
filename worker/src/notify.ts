@@ -252,9 +252,14 @@ export async function runReminders(env: Env, now = Date.now()): Promise<void> {
         createdAt: p.created_at,
       },
     };
-    await env.DB.prepare(`UPDATE pending_alerts SET repeats = ?, last_notified = ? WHERE message_id = ? AND acked_at IS NULL`)
-      .bind(reminder, now, p.message_id)
-      .run();
-    await env.NOTIFY_QUEUE.send(job);
+    try {
+      // Counted after it's queued: if that fails, the next run sends it.
+      await env.NOTIFY_QUEUE.send(job);
+      await env.DB.prepare(`UPDATE pending_alerts SET repeats = ?, last_notified = ? WHERE message_id = ? AND acked_at IS NULL`)
+        .bind(reminder, now, p.message_id)
+        .run();
+    } catch (err) {
+      console.error("Reminder failed, will try again", err);
+    }
   }
 }

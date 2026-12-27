@@ -184,6 +184,30 @@ describe("an incident that comes back", () => {
   });
 });
 
+describe("an alert that can't be fully delivered", () => {
+  // The reminder is stored after the message is, so refusing it fails the post half-way.
+  const breakReminders = (on) =>
+    w.sql(on ? `CREATE TRIGGER broken BEFORE INSERT ON pending_alerts BEGIN SELECT RAISE(ABORT, 'broken for this test'); END` : `DROP TRIGGER broken`);
+  const fire = () => hook({ title: "Cache down", severity: "critical", key: "cache" });
+
+  test("the webhook answers 503; the sender's retry finishes the job without a second message", async () => {
+    breakReminders(true);
+    const failed = await fire();
+    breakReminders(false);
+    assert.equal(failed.status, 503);
+    assert.match((await failed.json()).error, /again/);
+    assert.equal((await fire()).status, 200);
+    await sleep(300);
+    const cards = alertMsgs().filter((m) => m.alert.title === "Cache down");
+    assert.equal(cards.length, 1);
+    const inc = await byTitle("Cache down");
+    assert.equal(inc.messageId, cards[0].id);
+    assert.equal(w.sql(`SELECT COUNT(*) AS n FROM pending_alerts WHERE incident_id = '${inc.id}'`)[0].n, 1);
+    const { incident } = await w.api(`/api/incidents/${inc.id}`, { token: owner.token });
+    assert.deepEqual(incident.timeline.map((e) => e.type), ["alert"]);
+  });
+});
+
 describe("incidents through API tokens", () => {
   let reader, writer, elsewhere, inc;
   before(async () => {
