@@ -255,7 +255,7 @@ Then ask the agent something like *"Check TeamChat for open incidents and invest
 
 **Agent brief.** Every incident card has an **Agent brief** button (web: a dialog with **Copy**; Android: the share sheet). It's a ready-to-paste prompt with the incident summary, the evidence, what to investigate for that kind of alert, and the ground rules: investigate, explain, propose a fix for review, don't deploy. It works without MCP. Tokens can fetch it too: `GET /api/v1/incidents/:id/brief`.
 
-**Prompt injection.** Alert content comes from outside, so the brief puts every piece of it inside code fences (longer than any fence in the content, so it can't close them) and tells the agent to treat it as data. The MCP server's instructions and the `get_incident` description say the same. Tokens can't reach chat, settings or anything outside their channels' incidents and monitors.
+**Prompt injection.** Alert content comes from outside, so the brief puts every piece of it, including the title and the names of the source, channel and people, inside code fences (longer than any fence in the content, so it can't close them) and tells the agent to treat it as data. Outside the fences there is only fixed text and values TeamChat generates (ids, status, severity, times, counts). The MCP server's instructions and the `get_incident` description say the same. Tokens can't reach chat, settings or anything outside their channels' incidents and monitors.
 
 ## Sessions and sign-in
 
