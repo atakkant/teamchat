@@ -3,9 +3,10 @@
 // Save as `app/global-error.tsx` (it catches errors the other error boundaries don't), and add the
 // same useEffect to your `app/error.tsx` files if you have them.
 //
-// Browser code can't keep a secret, so use a separate webhook for browser errors (its URL is
-// visible to anyone who opens your site) in NEXT_PUBLIC_TEAMCHAT_BROWSER_WEBHOOK_URL. TeamChat
-// limits each webhook to 120 alerts a minute; delete and recreate the webhook if it's abused.
+// Browser code can't keep a secret (the URL is visible to anyone who opens your site), so create a
+// separate webhook with "Used by: a web page" and put it in NEXT_PUBLIC_TEAMCHAT_BROWSER_WEBHOOK_URL.
+// TeamChat accepts only warnings and info from it, never "critical" or "resolved", and limits it to
+// 20 alerts a minute. Never use a server's webhook here.
 import { useEffect } from "react";
 
 function hash(s: string): string {

@@ -1,11 +1,11 @@
 // TeamChat error reporting for any website: uncaught errors and unhandled promise rejections.
 // Paste into a <script> near the top of your page (or import it first in your bundle), with the
-// URL of a webhook made for browser errors. Browser code can't keep a secret: anyone who opens your
-// site can see this URL, so give browser errors their own webhook (TeamChat limits each webhook to
-// 120 alerts a minute; delete and recreate it if it's abused).
+// URL of a webhook created with "Used by: a web page". Browser code can't keep a secret: anyone who
+// opens your site can see this URL. TeamChat accepts only warnings and info from such a webhook, never
+// "critical" or "resolved", and limits it to 20 alerts a minute. Never use a server's webhook here.
 (function () {
   var WEBHOOK = "https://YOUR-TEAMCHAT/api/hooks/YOUR-BROWSER-WEBHOOK-SECRET";
-  var SEVERITY = "warning"; // browser errors are often noisy; use "critical" to be woken up
+  var SEVERITY = "warning"; // or "info"; a web page's webhook can't send "critical"
   var sent = {};
   var count = 0;
 

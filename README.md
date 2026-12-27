@@ -121,7 +121,7 @@ Each incident keeps a **timeline**: alerts, repeats, acknowledgements, updates f
 0 3 * * * if /path/to/backup.sh > /tmp/job.log 2>&1; then curl -fsS -m 10 --retry 3 '<url>'; else curl -fsS -m 10 --retry 3 --data-binary @/tmp/job.log '<url>/fail'; fi
 ```
 
-**Incoming webhooks** (⚙ → Incoming webhooks): each webhook is a secret URL. Anything that can make an HTTP POST can send alerts to it:
+**Incoming webhooks** (⚙ → Incoming webhooks): each webhook is a secret URL. Anything that can make an HTTP POST can send alerts to it. When you create one, choose who uses it: **a server**, or **a web page**, whose URL anyone can read (its [limits](#app-errors-node-nextjs-browsers-python-and-sentry) keep strangers from paging you or closing incidents).
 
 ```bash
 curl -X POST 'https://YOUR-WORKER/api/hooks/<token>' \
@@ -156,7 +156,7 @@ process.on("uncaughtException", async (err) => {
 
 ### App errors: Node, Next.js, browsers, Python and Sentry
 
-[`examples/error-reporting/`](examples/error-reporting) has copy-paste snippets that send uncaught errors to a webhook: Node.js/Express, Next.js (server `onRequestError` and the browser error boundary), any website (`window.onerror` and unhandled rejections) and Python. Each sends a dedup key built from the error itself, so the same error firing again folds into the open incident, and throttles itself. Each has a sample payload to try with `curl`. Browser snippets need their own webhook, since browser code can't keep its URL secret.
+[`examples/error-reporting/`](examples/error-reporting) has copy-paste snippets that send uncaught errors to a webhook: Node.js/Express, Next.js (server `onRequestError` and the browser error boundary), any website (`window.onerror` and unhandled rejections) and Python. Each sends a dedup key built from the error itself, so the same error firing again folds into the open incident, and throttles itself. Each has a sample payload to try with `curl`. Browser snippets need their own webhook, created with **Used by: a web page**, since browser code can't keep its URL secret. For such a webhook TeamChat turns `critical` into `warning`, ignores `resolved`, and accepts 20 alerts a minute (120 for a server's) and 20 new incidents or info messages an hour.
 
 **Sentry** webhooks are recognised too (issue alerts, issues, metric alerts, errors, and the legacy WebHooks plugin): the incident gets the error's title, the culprit, top stack frames and a link back, it's keyed by the Sentry issue, and resolving the issue in Sentry resolves it. Setup is in the [examples README](examples/error-reporting/README.md#sentry). Vercel log drains aren't supported yet.
 

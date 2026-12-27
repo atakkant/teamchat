@@ -956,7 +956,7 @@ async function loadSettings() {
   );
   $("webhook-list").replaceChildren(
     ...webhooks.map((h) =>
-      listItem([span(h.name, "grow"), span(`last used ${ago(h.lastUsed)}`, "muted small")], async () => {
+      listItem([span(h.name, "grow"), span(`${h.type === "browser" ? "web page · " : ""}last used ${ago(h.lastUsed)}`, "muted small")], async () => {
         if (!(await ui.confirm(`Delete webhook "${h.name}"?`, "Systems using its URL will stop being able to post.", { submit: "Delete", danger: true }))) return;
         await api(`/api/webhooks/${h.id}`, { method: "DELETE" });
         loadSettings();
@@ -1021,14 +1021,19 @@ $("monitor-form").onsubmit = async (e) => {
 $("webhook-form").onsubmit = async (e) => {
   e.preventDefault();
   const form = e.target;
-  const { url } = await api(`/api/channels/${state.current.id}/webhooks`, {
+  const { url, webhook } = await api(`/api/channels/${state.current.id}/webhooks`, {
     method: "POST",
     json: Object.fromEntries(new FormData(form)),
   });
   form.reset();
   state.newHookUrl = url;
+  state.newHookSeverity = webhook.type === "browser" ? "warning" : "critical";
+  $("new-hook-type").textContent =
+    webhook.type === "browser"
+      ? "It's for a web page: critical alerts arrive as warnings, and it can't resolve incidents."
+      : "Keep it secret, and don't put it in a web page.";
   // One line, so it can't be broken by line wrapping when copied into a terminal.
-  state.newHookCurl = `curl -X POST '${url}' -H 'Content-Type: application/json' -d '{"title":"Test alert","text":"Sent from the terminal","severity":"critical"}'`;
+  state.newHookCurl = `curl -X POST '${url}' -H 'Content-Type: application/json' -d '{"title":"Test alert","text":"Sent from the terminal","severity":"${state.newHookSeverity}"}'`;
   $("new-hook-url").textContent = url;
   $("new-hook-example").textContent = `Test command (use "Copy test command" rather than selecting it):\n${state.newHookCurl}`;
   $("hook-status").textContent = "";
@@ -1052,7 +1057,7 @@ $("send-hook-test").onclick = async () => {
   const res = await fetch(state.newHookUrl, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ title: "Test alert", text: "Sent through the new webhook", severity: "critical" }),
+    body: JSON.stringify({ title: "Test alert", text: "Sent through the new webhook", severity: state.newHookSeverity }),
   });
   $("hook-status").textContent = res.ok ? "Sent. Check the channel and your phone." : `Failed (${res.status})`;
   $("hook-status").className = res.ok ? "small ok" : "small error";

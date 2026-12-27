@@ -5,7 +5,7 @@ Copy-paste snippets that turn uncaught errors into TeamChat incidents. Each one 
 with a **dedup key** (the error's type, its message with numbers and ids removed, and where it was
 thrown), so the same error firing again folds into the open incident instead of paging you again.
 Each also throttles itself (once a minute per error, 20 reports a minute), and TeamChat limits each
-webhook to 120 alerts a minute.
+webhook to 120 alerts a minute (20 for a web page's webhook).
 
 | File | For | Catches |
 |---|---|---|
@@ -18,9 +18,16 @@ webhook to 120 alerts a minute.
 Server snippets read the webhook URL from `TEAMCHAT_WEBHOOK_URL`; keep it secret, like a password.
 
 **Browser code can't keep a secret**: anyone who opens your site can read the URL in it. Make a
-separate webhook for browser errors (ideally in its own channel), and delete and recreate it if it's
-ever abused. Browser errors are sent as `warning` by default, since they're often noisy (old
-browsers, extensions); change `SEVERITY` to `critical` if you want to be woken up.
+separate webhook for browser errors, with **Used by: a web page**, and never put a server's webhook
+in browser code. TeamChat holds a web page's webhook to less, whatever is sent to it:
+
+- `critical` arrives as `warning`, so a stranger can't wake you up all night. Browser errors are
+  always warnings; to be paged for something, report it from your server.
+- `resolved` is ignored, so nobody can close your incidents.
+- It takes 20 alerts a minute, and opens at most 20 new incidents (or info messages) an hour. After
+  that it answers `429`; repeats of open incidents are still counted.
+
+Delete and recreate it if it's ever abused.
 
 Error messages and stack traces go into the chat message as they are. In the stored payload (the
 incident timeline, the agent brief, AI triage) things that look like secrets are redacted, but don't

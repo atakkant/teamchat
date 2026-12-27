@@ -56,6 +56,11 @@ import type { Attachment, Env, NotifyJob } from "./types";
 export { ChannelRoom } from "./channel";
 
 const MAX_WEBHOOK_BODY = 64 * 1024;
+// A browser webhook's URL is in a public web page, so anyone can post to it. It can't page people
+// (critical becomes warning) or close incidents (resolved is ignored), and it's limited to this many
+// alerts a minute and this many new incidents and info messages an hour.
+const BROWSER_ALERTS_PER_MINUTE = 20;
+const BROWSER_NEW_PER_HOUR = 20;
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 const WS_TICKET_TTL_MS = 60_000;
 const FILE_LINK_TTL_MS = 2 * 60_000;
@@ -495,11 +500,13 @@ async function route(req: Request, env: Env): Promise<Response> {
   // ---------- Incoming webhooks (authenticated by the secret in the URL) ----------
   if ((m = path.match(/^\/api\/hooks\/([A-Za-z0-9_-]{20,})$/))) {
     if (method !== "POST") throw new HttpError(405, "Send alerts with POST");
-    const hook = await env.DB.prepare(`SELECT id, channel_id, name FROM webhooks WHERE token_hash = ?`)
+    const hook = await env.DB.prepare(`SELECT id, channel_id, name, type FROM webhooks WHERE token_hash = ?`)
       .bind(await sha256Hex(m[1]))
-      .first<{ id: string; channel_id: string; name: string }>();
+      .first<{ id: string; channel_id: string; name: string; type: "server" | "browser" }>();
     if (!hook) throw new HttpError(404, "Unknown webhook");
-    await limit(env, `hook:${hook.id}`, 120, 60_000, "Too many alerts from this webhook (120 per minute max)");
+    const browser = hook.type === "browser";
+    const perMinute = browser ? BROWSER_ALERTS_PER_MINUTE : 120;
+    await limit(env, `hook:${hook.id}`, perMinute, 60_000, `Too many alerts from this webhook (${perMinute} per minute max)`);
     const raw = await readCapped(req, MAX_WEBHOOK_BODY);
     let parsed: ReturnType<typeof parseAlertPayload>;
     try {
@@ -510,13 +517,21 @@ async function route(req: Request, env: Env): Promise<Response> {
     }
     if (parsed.ignore) return json({ ok: true, ignored: parsed.ignore });
     if (!parsed.title && !parsed.text) throw new HttpError(400, "Empty alert");
+    if (browser && parsed.severity === "resolved") return json({ ok: true, ignored: "browser webhooks can't resolve incidents" });
+    if (browser && parsed.severity === "critical") parsed.severity = "warning";
     await postAlert(
       env,
       hook.channel_id,
       { id: `hook:${hook.id}`, name: hook.name },
       { severity: parsed.severity, title: parsed.title || hook.name, source: hook.name, key: parsed.key ?? null },
       parsed.text,
-      { payload: raw, evidence: { webhook: hook.name, contentType: req.headers.get("Content-Type") ?? null, sentryResource: req.headers.get("Sentry-Hook-Resource") ?? undefined } },
+      {
+        payload: raw,
+        evidence: { webhook: hook.name, contentType: req.headers.get("Content-Type") ?? null, sentryResource: req.headers.get("Sentry-Hook-Resource") ?? undefined },
+        beforeNew: browser
+          ? () => limit(env, `hook-new:${hook.id}`, BROWSER_NEW_PER_HOUR, 3600_000, `This browser webhook can open ${BROWSER_NEW_PER_HOUR} new incidents an hour`)
+          : undefined,
+      },
     );
     await env.DB.prepare(`UPDATE webhooks SET last_used = ? WHERE id = ?`).bind(Date.now(), hook.id).run();
     return json({ ok: true, severity: parsed.severity });
@@ -1264,7 +1279,7 @@ async function route(req: Request, env: Env): Promise<Response> {
     if (method === "GET") {
       const ch = await requireMember(env, m[1], me.sub);
       const { results } = await env.DB.prepare(
-        `SELECT id, name, created_at AS createdAt, last_used AS lastUsed FROM webhooks WHERE channel_id = ? ORDER BY created_at`,
+        `SELECT id, name, type, created_at AS createdAt, last_used AS lastUsed FROM webhooks WHERE channel_id = ? ORDER BY created_at`,
       )
         .bind(ch.id)
         .all();
@@ -1272,18 +1287,19 @@ async function route(req: Request, env: Env): Promise<Response> {
     }
     if (method === "POST") {
       const ch = await requireChannelAdmin(env, m[1], me.sub);
-      const { name } = await body<{ name: string }>(req);
+      const { name, type = "server" } = await body<{ name: string; type?: string }>(req);
+      if (type !== "server" && type !== "browser") throw new HttpError(400, "type must be 'server' or 'browser'");
       const cleanHookName = (name ?? "").trim().slice(0, 60);
       if (!cleanHookName) throw new HttpError(400, "Give the webhook a name, e.g. 'Production API'");
       const id = crypto.randomUUID();
       const token = newToken();
       await env.DB.prepare(
-        `INSERT INTO webhooks (id, token_hash, channel_id, name, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO webhooks (id, token_hash, channel_id, name, type, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
-        .bind(id, await sha256Hex(token), ch.id, cleanHookName, me.sub, Date.now())
+        .bind(id, await sha256Hex(token), ch.id, cleanHookName, type, me.sub, Date.now())
         .run();
       // The full URL is returned only once; only its hash is stored.
-      return json({ webhook: { id, name: cleanHookName }, url: `${url.origin}/api/hooks/${token}` }, 201);
+      return json({ webhook: { id, name: cleanHookName, type }, url: `${url.origin}/api/hooks/${token}` }, 201);
     }
   }
 

@@ -230,7 +230,7 @@
             <button type="submit" class="btn">Start watching</button>
           </form>
           <p class="small" id="welcome-monitor-status"></p>
-          <p class="muted small">App errors too: there are snippets for Node, Next.js, browsers and Python, and Sentry works out of the box (see <a href="https://github.com/atakkant/teamchat/tree/main/examples/error-reporting" target="_blank" rel="noopener">examples/error-reporting</a>).</p>
+          <p class="muted small">App errors too: there are snippets for Node, Next.js, browsers and Python, and Sentry works out of the box. For errors in the browser, make a separate webhook used by <em>a web page</em>, since its URL is public (see <a href="https://github.com/atakkant/teamchat/tree/main/examples/error-reporting" target="_blank" rel="noopener">examples/error-reporting</a>).</p>
         </li>
         <li id="step-phone">
           <h4><span class="tick"></span>Choose how you're woken up</h4>
@@ -452,10 +452,14 @@
         <ul class="item-list" id="webhook-list"></ul>
         <form id="webhook-form" class="inline-form">
           <input name="name" placeholder="Name (e.g. Production API)" required />
+          <label class="select-label">Used by
+            <select name="type"><option value="server">a server (URL stays secret)</option><option value="browser">a web page (URL is public)</option></select>
+          </label>
           <button type="submit">Create webhook</button>
         </form>
+        <p class="muted small">Anyone who opens a web page can read the URL in it, so its webhook can't send critical alerts or resolve incidents, and has lower limits.</p>
         <div class="new-hook hidden" id="new-hook">
-          <p><strong>Copy this URL now.</strong> It won't be shown again.</p>
+          <p><strong>Copy this URL now.</strong> It won't be shown again. <span id="new-hook-type"></span></p>
           <code id="new-hook-url"></code>
           <div class="hook-actions">
             <button type="button" id="copy-hook-url">Copy URL</button>
