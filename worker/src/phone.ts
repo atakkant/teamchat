@@ -1,15 +1,16 @@
 import { signValue, verifyValue } from "./auth";
 import { monitorUrlProblem } from "./alerts";
 import { seal, unseal } from "./secrets";
-import type { Env, NotifyJob, Severity } from "./types";
+import type { AlertInfo, Env, NotifyJob, Severity } from "./types";
 import { type WebPushSub, sendWebPush } from "./webpush";
 
 /**
  * Phone alerts without the native app. Alongside Expo pushes, each notification also goes to:
  *  - the person's browsers that turned on web push (the web app installed as a PWA on a phone works
  *    too), with an Acknowledge button on alerts;
- *  - their alert routes: an ntfy topic (ntfy.sh or self-hosted) or a Telegram chat. Routes get
- *    alerts only (critical, or critical and warning plus resolved), with an Acknowledge action.
+ *  - their alert routes: an ntfy topic (ntfy.sh or self-hosted) or a Telegram chat. A route gets
+ *    critical alerts only, or critical and warning alerts, RESOLVED and agents' incident updates.
+ *    Critical and warning alerts have an Acknowledge action.
  * Reminders for unacknowledged critical alerts go through the same path, so they re-push everywhere.
  */
 
@@ -202,10 +203,12 @@ export async function sealRouteConfig(env: Env, config: NtfyConfig | TelegramCon
   return seal(env, JSON.stringify(config));
 }
 
-function routeWants(min: "critical" | "warning", severity: Severity): boolean {
-  if (severity === "critical") return true;
+function routeWants(min: "critical" | "warning", alert: AlertInfo): boolean {
+  if (alert.severity === "critical") return true;
   if (min === "critical") return false;
-  return severity === "warning" || severity === "resolved";
+  // An info alert about an incident is an agent's update on it (post_incident_update). Others, like
+  // "Deployed v2", and AI triage notes (chat messages) don't go to routes.
+  return alert.severity !== "info" || !!alert.incidentId;
 }
 
 async function inBatches<T>(env: Env, userIds: string[], sql: (ph: string) => string, extra: unknown[] = []): Promise<T[]> {
@@ -244,7 +247,7 @@ export async function deliverPhone(
                WHERE w.user_id IN (${ph}) AND (w.session_id IS NULL OR (s.revoked_at IS NULL AND s.expires_at > ?))`,
       [Date.now()],
     );
-    const routes = alert && alert.severity !== "info"
+    const routes = alert
       ? await inBatches<RouteRow>(env, userIds, (ph) => `SELECT id, user_id, kind, config, min_severity FROM alert_routes WHERE user_id IN (${ph})`)
       : [];
 
@@ -275,7 +278,7 @@ export async function deliverPhone(
         if (result === "gone") gone.push(s.endpoint);
       }),
       ...routes
-        .filter((r) => routeWants(r.min_severity, alert!.severity))
+        .filter((r) => routeWants(r.min_severity, alert!))
         .map(async (r) => {
           const t = await tokenFor(r.user_id);
           await sendToRoute(env, r, {
