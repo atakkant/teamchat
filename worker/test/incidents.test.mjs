@@ -138,6 +138,52 @@ describe("alerts without a key", () => {
   });
 });
 
+describe("an incident that comes back", () => {
+  const cards = () => alertMsgs().filter((m) => m.alert.title === "Queue stuck");
+  const fire = () => hook({ title: "Queue stuck", severity: "critical", key: "queue" });
+  const age = (ms) => {
+    w.sql(`UPDATE incidents SET opened_at = opened_at - ${ms}, last_alert_at = last_alert_at - ${ms}, notified_at = notified_at - ${ms} WHERE title = 'Queue stuck'`);
+  };
+
+  test("acknowledged, quiet for 3 days, then firing again: a new message, reminder and an open incident", async () => {
+    await fire();
+    await sock.waitFor((f) => f.type === "message" && f.message.alert?.title === "Queue stuck");
+    await w.api(`/api/channels/${ch}/messages/${cards()[0].id}/ack`, { token: owner.token, method: "POST" });
+    await fire();
+    assert.equal(cards().length, 1, "still within the quiet period");
+    age(3 * 86400_000);
+    await Promise.all([fire(), fire(), fire()]);
+    await sleep(500);
+    assert.equal(cards().length, 2, "one new message, however many arrived at once");
+    const inc = await byTitle("Queue stuck");
+    assert.deepEqual([inc.status, inc.acknowledgedBy, inc.messageId], ["open", null, cards()[1].id]);
+    const { incident } = await w.api(`/api/incidents/${inc.id}`, { token: owner.token });
+    assert.equal(incident.timeline.filter((e) => e.type === "recurred").length, 1);
+    assert.equal(w.sql(`SELECT COUNT(*) AS n FROM pending_alerts WHERE incident_id = '${inc.id}' AND acked_at IS NULL`)[0].n, 1);
+  });
+
+  test("acknowledging any of its messages acknowledges the others", async () => {
+    age(3 * 86400_000);
+    await fire();
+    await sleep(500);
+    assert.equal(cards().length, 3);
+    const inc = await byTitle("Queue stuck");
+    await w.api(`/api/channels/${ch}/messages/${cards()[1].id}/ack`, { token: owner.token, method: "POST" });
+    await sock.waitFor((f) => f.type === "ack" && f.id === cards()[2].id && f.ack.by === "Ops");
+    assert.equal((await byTitle("Queue stuck")).status, "acknowledged");
+    assert.equal(w.sql(`SELECT COUNT(*) AS n FROM pending_alerts WHERE incident_id = '${inc.id}' AND acked_at IS NULL`)[0].n, 0);
+  });
+
+  test("with no alert for a day, the cron resolves it", async () => {
+    age(25 * 3600_000);
+    await w.tick();
+    const inc = await byTitle("Queue stuck");
+    assert.equal(inc.status, "resolved");
+    const { incident } = await w.api(`/api/incidents/${inc.id}`, { token: owner.token });
+    assert.match(incident.timeline.at(-1).text, /automatically/);
+  });
+});
+
 describe("incidents through API tokens", () => {
   let reader, writer, elsewhere, inc;
   before(async () => {

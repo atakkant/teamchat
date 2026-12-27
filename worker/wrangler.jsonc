@@ -62,6 +62,14 @@
     "AI_LIMIT_CLAUDE_PER_DAY": "20",
     "AI_LIMIT_WORKSPACE_PER_DAY": "300",
     "AI_LIMIT_SERVER_PER_DAY": "1000",
+    // Alerts that fold into an open incident are silent. When one arrives after this many minutes
+    // without any, it notifies again (and reopens an acknowledged incident).
+    "ALERT_QUIET_MINUTES": "60",
+    // A critical incident nobody acknowledged that keeps firing notifies this often after its
+    // reminders (every 5 minutes for an hour) have ended.
+    "ALERT_RENOTIFY_MINUTES": "60",
+    // Webhook incidents with no alert for this many hours are resolved automatically. "0" = never.
+    "INCIDENT_AUTO_RESOLVE_HOURS": "24",
     // "false" stops members creating their own workspaces on this server.
     "ALLOW_WORKSPACE_CREATION": "true"
   },

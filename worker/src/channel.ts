@@ -105,7 +105,7 @@ export class ChannelRoom extends DurableObject<Env> {
 
     if (url.pathname === "/post" && req.method === "POST") {
       // Lets clients (or bots/integrations) post over plain HTTP instead of a WebSocket.
-      const body = (await req.json()) as { text: string; attachment?: Attachment | null; alert?: AlertInfo | null };
+      const body = (await req.json()) as { text: string; attachment?: Attachment | null; alert?: AlertInfo | null; remind?: boolean };
       const userId = req.headers.get("X-User-Id")!;
       const notices: string[] = [];
       const msg = await this.handleSend(
@@ -115,6 +115,7 @@ export class ChannelRoom extends DurableObject<Env> {
         // Only the Worker's own webhook/monitor code can mark a message as an alert.
         userId.startsWith("bot:") ? (body.alert ?? null) : null,
         (text) => notices.push(text),
+        body.remind !== false,
       );
       if (msg) return Response.json({ message: msg, notices });
       return notices.length && /too fast|3 times/.test(notices[0])
@@ -210,6 +211,7 @@ export class ChannelRoom extends DurableObject<Env> {
     rawAttachment: unknown,
     alert: AlertInfo | null = null,
     notify: Notify = () => {},
+    remind = true,
   ): Promise<ChatMessage | null> {
     const text = (typeof rawText === "string" ? rawText : "").trim().slice(0, MAX_TEXT);
     // People (not bots, which have their own limits) can't flood the channel or keep pinging everyone.
@@ -240,7 +242,7 @@ export class ChannelRoom extends DurableObject<Env> {
       createdAt: Date.now(),
     });
     this.broadcast({ type: "message", message: msg });
-    if (alert && author.userId.startsWith("bot:")) await this.trackAlert(msg, author.userId);
+    if (alert && author.userId.startsWith("bot:")) await this.trackAlert(msg, author.userId, remind);
     await this.enqueueNotification(msg);
 
     // Bots (webhooks, monitors) never trigger the AI, so a noisy system can't run up AI costs.
@@ -349,14 +351,15 @@ export class ChannelRoom extends DurableObject<Env> {
   }
 
   /**
-   * Critical alerts wait in D1 for someone to acknowledge them; the cron re-sends the push until then.
+   * Critical alerts wait in D1 for someone to acknowledge them; the cron re-sends the push until then
+   * (unless remind is false: an incident's slow repeats are one push each).
    * A RESOLVED alert from the same source (and key, if the sender gave one) closes them automatically.
    */
-  private async trackAlert(msg: ChatMessage, sourceId: string): Promise<void> {
+  private async trackAlert(msg: ChatMessage, sourceId: string, remind: boolean): Promise<void> {
     const alert = msg.alert!;
     if (sourceId.startsWith("bot:test:")) return; // test alerts never nag
     try {
-      if (alert.severity === "critical") {
+      if (alert.severity === "critical" && remind) {
         await this.env.DB.prepare(
           `INSERT INTO pending_alerts (message_id, channel_id, source_id, alert_key, title, text, source_name, created_at, last_notified, incident_id)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -407,7 +410,11 @@ export class ChannelRoom extends DurableObject<Env> {
     await this.env.DB.prepare(`UPDATE pending_alerts SET acked_by = ?, acked_at = ? WHERE message_id = ? AND acked_at IS NULL`)
       .bind(ack.by, ack.at, messageId)
       .run();
-    if (alert.incidentId) await incidentAcknowledged(this.env, alert.incidentId, userName).catch((err) => console.error(err));
+    if (alert.incidentId) {
+      // The incident's other messages (an escalation, a recurrence) are the same problem.
+      const others = await incidentAcknowledged(this.env, alert.incidentId, userName).catch((err) => (console.error(err), []));
+      for (const id of others) this.setAck(id, ack);
+    }
     return { ack, alreadyAcked: false };
   }
 

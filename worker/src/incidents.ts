@@ -1,3 +1,4 @@
+import { MAX_REMINDERS, alertTiming } from "./alert-timing";
 import { redact, redactPayload } from "./redact";
 import type { AlertInfo, ChatMessage, Env, Severity } from "./types";
 
@@ -7,7 +8,10 @@ import type { AlertInfo, ChatMessage, Env, Severity } from "./types";
  * A webhook alert without a key is grouped by its title (see groupKeyFor). A RESOLVED alert closes it, using the same matching rule as auto-resolve always has: with a key,
  * the incidents with that key; without one, every open incident from that source.
  *
- * The first alert message is the incident's card in the channel. Reminders (pending_alerts) still
+ * Repeats notify again when they arrive after a quiet period, or when a critical incident nobody
+ * acknowledged keeps firing after its reminders ended (alert-timing.ts).
+ *
+ * The latest alert message is the incident's card in the channel. Reminders (pending_alerts) still
  * work per message and carry the incident id, so acknowledging or resolving the incident stops them.
  */
 
@@ -34,6 +38,10 @@ export interface IncidentRow {
   resolved_at: number | null;
   resolved_by: string | null;
   triage_state: string | null;
+  notified_at: number | null;
+  notify: "opened" | "escalated" | "recurred" | "still_firing" | null; // a message is due
+  notify_severity: "critical" | "warning" | null;
+  notify_id: string | null;
 }
 
 /** Extra context stored with an alert: the sender's raw payload and, for monitors, the check result. */
@@ -101,6 +109,7 @@ export async function postToChannel(
   author: { userId: string; userName: string },
   text: string,
   alert: AlertInfo | null = null,
+  opts: { remind?: boolean } = {},
 ): Promise<ChatMessage | null> {
   const stub = env.CHANNEL.get(env.CHANNEL.idFromName(ch.id));
   const res = await stub.fetch("https://channel/post", {
@@ -114,7 +123,7 @@ export async function postToChannel(
       "X-Channel-Kind": ch.kind,
       "X-Workspace-Id": ch.workspace_id ?? "default",
     },
-    body: JSON.stringify({ text, alert }),
+    body: JSON.stringify({ text, alert, ...opts }),
   });
   if (!res.ok) return null;
   return ((await res.json()) as { message: ChatMessage }).message;
@@ -133,6 +142,8 @@ function eventData(messageId: string | null, ctx: AlertContext) {
     evidence: ctx.evidence ? JSON.parse(redact(JSON.stringify(ctx.evidence))) : undefined,
   };
 }
+
+const eventText = (alert: AlertInfo, text: string) => `${alert.title}${text ? `\n${redact(text)}` : ""}`;
 
 /** Called after an incident opens (set by the AI triage milestone; a no-op until then). */
 export type OnIncidentOpened = (env: Env, incident: IncidentRow) => Promise<void>;
@@ -178,7 +189,7 @@ export async function handleAlert(
       .all<{ id: string }>();
     const msg = await postToChannel(env, ch, author, text, { ...alert, incidentId: closed[0]?.id ?? null });
     for (const { id } of closed) {
-      await addEvent(env, id, "resolve", alert.source, `${alert.title}${text ? `\n${redact(text)}` : ""}`, eventData(msg?.id ?? null, ctx));
+      await addEvent(env, id, "resolve", alert.source, eventText(alert, text), eventData(msg?.id ?? null, ctx));
       const r = await getIncident(env, id);
       if (r) await closeReminders(env, r, "resolved automatically");
       await notifyIncident(env, ch.id, id);
@@ -186,13 +197,34 @@ export async function handleAlert(
     return true;
   }
 
-  // Critical or warning: open a new incident or fold into the open one, in one statement.
+  // Critical or warning: open a new incident or fold into the open one, and decide whether this alert
+  // notifies, all in one statement: the values it compares are the ones from before this alert, and
+  // when several arrive at once only one of them gets to notify (its notify_id is stored).
+  const { quietMs, renotifyMs } = alertTiming(env);
+  const notifyId = crypto.randomUUID();
+  const escalates = `(severity = 'warning' AND excluded.severity = 'critical')`;
+  const recurs = `(excluded.last_alert_at - last_alert_at >= ${quietMs})`;
+  const stillFiring = `(severity = 'critical' AND status = 'open' AND excluded.last_alert_at - COALESCE(notified_at, opened_at) >= ${renotifyMs}
+    AND NOT EXISTS (SELECT 1 FROM pending_alerts p WHERE p.incident_id = incidents.id AND p.acked_at IS NULL
+                    AND (p.repeats < ${MAX_REMINDERS} OR excluded.last_alert_at - p.last_notified < ${renotifyMs})))`;
+  const due = `(${escalates} OR (notify IS NULL AND (${recurs} OR ${stillFiring})))`;
+  const reopens = `(${escalates} OR (notify IS NULL AND ${recurs}))`;
   const row = await env.DB.prepare(
     `INSERT INTO incidents (id, workspace_id, channel_id, source_id, source_type, source_ref, source_name, group_key, title, severity,
-                            opened_at, last_alert_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            opened_at, last_alert_at, notify, notify_severity, notify_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'opened', ?, ?)
      ON CONFLICT(channel_id, source_id, group_key) WHERE status != 'resolved'
-     DO UPDATE SET alert_count = alert_count + 1, last_alert_at = excluded.last_alert_at
+     DO UPDATE SET
+       alert_count = alert_count + 1,
+       last_alert_at = MAX(last_alert_at, excluded.last_alert_at),
+       notify = CASE WHEN ${escalates} THEN 'escalated' WHEN notify IS NOT NULL THEN notify
+                     WHEN ${recurs} THEN 'recurred' WHEN ${stillFiring} THEN 'still_firing' END,
+       notify_severity = CASE WHEN ${due} THEN excluded.notify_severity ELSE notify_severity END,
+       notify_id = CASE WHEN ${due} THEN excluded.notify_id ELSE notify_id END,
+       severity = CASE WHEN ${escalates} THEN 'critical' ELSE severity END,
+       status = CASE WHEN ${reopens} THEN 'open' ELSE status END,
+       acked_at = CASE WHEN ${reopens} THEN NULL ELSE acked_at END,
+       acked_by = CASE WHEN ${reopens} THEN NULL ELSE acked_by END
      RETURNING *`,
   )
     .bind(
@@ -208,31 +240,82 @@ export async function handleAlert(
       alert.severity,
       now,
       now,
+      alert.severity,
+      notifyId,
     )
     .first<IncidentRow>();
   if (!row) return false;
 
-  if (row.alert_count === 1) {
-    const msg = await postToChannel(env, ch, author, text, { ...alert, incidentId: row.id });
-    if (msg) await env.DB.prepare(`UPDATE incidents SET message_id = ? WHERE id = ?`).bind(msg.id, row.id).run();
-    await addEvent(env, row.id, "alert", alert.source, `${alert.title}${text ? `\n${redact(text)}` : ""}`, eventData(msg?.id ?? null, ctx));
-    row.message_id = msg?.id ?? null;
-    if (onOpened) await onOpened(env, row).catch((err) => console.error("onIncidentOpened failed", err));
-    return true;
-  }
-
-  // A repeat. A warning that turns critical is worth a new message and push; anything else folds silently.
-  if (row.severity === "warning" && alert.severity === "critical") {
-    await env.DB.prepare(`UPDATE incidents SET severity = 'critical', status = 'open', acked_at = NULL, acked_by = NULL WHERE id = ?`)
-      .bind(row.id)
-      .run();
-    const msg = await postToChannel(env, ch, author, text, { ...alert, incidentId: row.id });
-    await addEvent(env, row.id, "escalated", alert.source, `${alert.title}${text ? `\n${redact(text)}` : ""}`, eventData(msg?.id ?? null, ctx));
+  if (row.notify && row.notify_id === notifyId) {
+    await postDue(env, ch, author, row, alert, text, ctx);
   } else if (row.alert_count <= MAX_REPEAT_EVENTS) {
-    await addEvent(env, row.id, "repeat", alert.source, `${alert.title}${text ? `\n${redact(text)}` : ""}`, eventData(null, ctx));
+    await addEvent(env, row.id, "repeat", alert.source, eventText(alert, text), eventData(null, ctx));
   }
-  await notifyIncident(env, ch.id, row.id);
+  if (row.alert_count > 1) await notifyIncident(env, ch.id, row.id);
   return true;
+}
+
+/** Posts the message an incident is due, and records why in its timeline. */
+async function postDue(
+  env: Env,
+  ch: ChannelRow,
+  author: { userId: string; userName: string },
+  row: IncidentRow,
+  alert: AlertInfo,
+  text: string,
+  ctx: AlertContext,
+): Promise<void> {
+  const kind = row.notify!;
+  const why =
+    kind === "recurred"
+      ? `This is back: it was quiet for a while and is firing again (${row.alert_count} alerts so far).`
+      : kind === "still_firing"
+        ? `Still firing, and nobody has acknowledged it (${row.alert_count} alerts so far).`
+        : "";
+  const msg = await postToChannel(env, ch, author, [why, text].filter(Boolean).join("\n\n"), { ...alert, incidentId: row.id }, { remind: kind !== "still_firing" });
+  await env.DB.prepare(
+    `UPDATE incidents SET message_id = COALESCE(?1, message_id), notified_at = ?2, notify = NULL, notify_severity = NULL, notify_id = NULL
+     WHERE id = ?3 AND notify_id = ?4`,
+  )
+    .bind(msg?.id ?? null, Date.now(), row.id, row.notify_id)
+    .run();
+  // The new message has reminders of its own, so an older one's stop.
+  if (msg && kind !== "still_firing") {
+    await env.DB.prepare(`UPDATE pending_alerts SET acked_by = 'replaced by a newer message', acked_at = ? WHERE incident_id = ? AND message_id != ? AND acked_at IS NULL`)
+      .bind(Date.now(), row.id, msg.id)
+      .run();
+  }
+  await addEvent(env, row.id, kind === "opened" ? "alert" : kind, alert.source, eventText(alert, text), eventData(msg?.id ?? null, ctx));
+  if (kind === "opened" && onOpened) {
+    await onOpened(env, { ...row, message_id: msg?.id ?? null }).catch((err) => console.error("onIncidentOpened failed", err));
+  }
+}
+
+/**
+ * Runs every minute from the cron trigger. A webhook that never says "resolved" would leave its
+ * incidents open forever, so those with no alert for a day are resolved. Monitors and heartbeats
+ * report their own recovery, so theirs stay open until it happens.
+ */
+export async function autoResolveIncidents(env: Env, now = Date.now()): Promise<void> {
+  const { autoResolveMs } = alertTiming(env);
+  if (!autoResolveMs) return;
+  const { results } = await env.DB.prepare(
+    `UPDATE incidents SET status = 'resolved', resolved_at = ?1, resolved_by = 'resolved automatically'
+     WHERE status != 'resolved' AND last_alert_at <= ?2 AND id IN (
+       SELECT id FROM incidents
+       WHERE status != 'resolved' AND source_type = 'webhook' AND last_alert_at <= ?2 AND notify IS NULL
+       ORDER BY last_alert_at LIMIT 50
+     )
+     RETURNING *`,
+  )
+    .bind(now, now - autoResolveMs)
+    .all<IncidentRow>();
+  const hours = autoResolveMs / 3600_000;
+  for (const r of results) {
+    await addEvent(env, r.id, "resolve", "TeamChat", `Resolved automatically: no alerts for ${hours} hour${hours === 1 ? "" : "s"}.`, { automatic: true });
+    await closeReminders(env, r, "resolved automatically");
+    await notifyIncident(env, r.channel_id, r.id);
+  }
 }
 
 // ---------- Reading ----------
@@ -333,36 +416,45 @@ async function notifyIncident(env: Env, channelId: string, incidentId: string): 
     .catch(() => {});
 }
 
+/** Every alert message of this incident (its first one, escalations, recurrences). */
+async function incidentMessages(env: Env, r: IncidentRow): Promise<string[]> {
+  const { results } = await env.DB.prepare(
+    `SELECT message_id AS id FROM pending_alerts WHERE incident_id = ?1
+     UNION SELECT json_extract(data, '$.messageId') FROM incident_events
+           WHERE incident_id = ?1 AND type IN ('alert', 'escalated', 'recurred', 'still_firing')`,
+  )
+    .bind(r.id)
+    .all<{ id: string | null }>();
+  return [...new Set([r.message_id, ...results.map((x) => x.id)])].filter((id): id is string => !!id);
+}
+
 /** Stops every reminder for this incident and marks their messages as handled. */
 async function closeReminders(env: Env, r: IncidentRow, by: string): Promise<void> {
-  const { results } = await env.DB.prepare(
-    `UPDATE pending_alerts SET acked_by = ?, acked_at = ? WHERE incident_id = ? AND acked_at IS NULL RETURNING message_id`,
-  )
+  await env.DB.prepare(`UPDATE pending_alerts SET acked_by = ?, acked_at = ? WHERE incident_id = ? AND acked_at IS NULL`)
     .bind(by, Date.now(), r.id)
-    .all<{ message_id: string }>();
-  const ids = new Set(results.map((x) => x.message_id));
-  if (r.message_id) ids.add(r.message_id);
+    .run();
   await env.CHANNEL.get(env.CHANNEL.idFromName(r.channel_id))
-    .fetch("https://channel/close-acks", { method: "POST", body: JSON.stringify({ messageIds: [...ids], by }) })
+    .fetch("https://channel/close-acks", { method: "POST", body: JSON.stringify({ messageIds: await incidentMessages(env, r), by }) })
     .catch(() => {});
 }
 
 /**
  * Called by the channel when someone acknowledges an alert message: the incident is acknowledged
- * and its other reminders stop.
+ * and its other reminders stop. Returns its messages, for the channel to mark.
  */
-export async function incidentAcknowledged(env: Env, incidentId: string, by: string): Promise<void> {
+export async function incidentAcknowledged(env: Env, incidentId: string, by: string): Promise<string[]> {
   const r = await env.DB.prepare(
     `UPDATE incidents SET status = 'acknowledged', acked_at = ?, acked_by = ? WHERE id = ? AND status = 'open' RETURNING *`,
   )
     .bind(Date.now(), by, incidentId)
     .first<IncidentRow>();
-  if (!r) return;
+  if (!r) return [];
   await addEvent(env, r.id, "ack", by, null);
   await env.DB.prepare(`UPDATE pending_alerts SET acked_by = ?, acked_at = ? WHERE incident_id = ? AND acked_at IS NULL`)
     .bind(by, Date.now(), r.id)
     .run();
   await notifyIncident(env, r.channel_id, r.id);
+  return incidentMessages(env, r);
 }
 
 export async function acknowledgeIncident(env: Env, r: IncidentRow, by: string): Promise<{ incident: IncidentSummary; alreadyAcknowledged: boolean }> {

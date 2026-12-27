@@ -1633,7 +1633,7 @@ function renderIncidentBar(incidentId) {
   return bar;
 }
 
-const EVENT_LABEL = { alert: "Alert", repeat: "Fired again", escalated: "Escalated to critical", ack: "Acknowledged", update: "Update", triage: "AI triage", resolve: "Resolved" };
+const EVENT_LABEL = { alert: "Alert", repeat: "Fired again", escalated: "Escalated to critical", recurred: "Came back after a quiet period", still_firing: "Still firing, not acknowledged", ack: "Acknowledged", update: "Update", triage: "AI triage", resolve: "Resolved" };
 
 async function showIncident(incidentId) {
   const { incident: inc } = await api(`/api/incidents/${incidentId}`);
