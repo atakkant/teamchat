@@ -42,6 +42,7 @@ export interface IncidentRow {
   notify: "opened" | "escalated" | "recurred" | "still_firing" | null; // a message is due
   notify_severity: "critical" | "warning" | null;
   notify_id: string | null;
+  claimed_until: number | null;
 }
 
 /** Extra context stored with an alert: the sender's raw payload and, for monitors, the check result. */
@@ -63,6 +64,13 @@ const MAX_TEXT = 4000;
 export class IncidentError extends Error {
   constructor(public status: number, message: string) {
     super(message);
+  }
+}
+
+/** The alert didn't reach the channel. The sender gets a 503, so it can send it again. */
+export class AlertDeliveryError extends Error {
+  constructor() {
+    super("The alert couldn't be posted. Send it again.");
   }
 }
 
@@ -102,15 +110,19 @@ async function channelRow(env: Env, channelId: string): Promise<ChannelRow | nul
   return env.DB.prepare(`SELECT id, name, kind, workspace_id FROM channels WHERE id = ?`).bind(channelId).first<ChannelRow>();
 }
 
-/** Posts a message into a channel through its Durable Object (stored, broadcast and pushed). */
+/**
+ * Posts a message into a channel through its Durable Object (stored, broadcast and pushed). Throws if
+ * it couldn't. With opts.id, the message is the caller's to retry: posting the same id again never
+ * adds a second message, and it only succeeds once its reminder and its push are queued too.
+ */
 export async function postToChannel(
   env: Env,
   ch: ChannelRow,
   author: { userId: string; userName: string },
   text: string,
   alert: AlertInfo | null = null,
-  opts: { remind?: boolean } = {},
-): Promise<ChatMessage | null> {
+  opts: { id?: string; remind?: boolean } = {},
+): Promise<ChatMessage> {
   const stub = env.CHANNEL.get(env.CHANNEL.idFromName(ch.id));
   const res = await stub.fetch("https://channel/post", {
     method: "POST",
@@ -125,14 +137,23 @@ export async function postToChannel(
     },
     body: JSON.stringify({ text, alert, ...opts }),
   });
-  if (!res.ok) return null;
+  if (!res.ok) throw new Error(`The channel answered ${res.status}: ${(await res.text()).slice(0, 200)}`);
   return ((await res.json()) as { message: ChatMessage }).message;
 }
 
-async function addEvent(env: Env, incidentId: string, type: string, actor: string | null, text: string | null, data?: unknown) {
-  await env.DB.prepare(`INSERT INTO incident_events (incident_id, at, type, actor, text, data) VALUES (?, ?, ?, ?, ?, ?)`)
-    .bind(incidentId, Date.now(), type, actor, text ? text.slice(0, MAX_TEXT) : null, data === undefined ? null : JSON.stringify(data))
-    .run();
+function eventStatement(env: Env, incidentId: string, type: string, actor: string | null, text: string | null, data?: unknown) {
+  return env.DB.prepare(`INSERT INTO incident_events (incident_id, at, type, actor, text, data) VALUES (?, ?, ?, ?, ?, ?)`).bind(
+    incidentId,
+    Date.now(),
+    type,
+    actor,
+    text ? text.slice(0, MAX_TEXT) : null,
+    data === undefined ? null : JSON.stringify(data),
+  );
+}
+
+async function addEvent(...args: Parameters<typeof eventStatement>) {
+  await eventStatement(...args).run();
 }
 
 function eventData(messageId: string | null, ctx: AlertContext) {
@@ -154,7 +175,8 @@ export function setOnIncidentOpened(fn: OnIncidentOpened) {
 
 /**
  * Handles an alert from a webhook, monitor or heartbeat: opens, folds into, or resolves an incident,
- * and posts the alert message when one is needed. Returns false if the channel doesn't exist.
+ * and posts the alert message when one is needed. Returns false if the channel doesn't exist. Throws
+ * if a message that was needed couldn't be posted: the caller must report that or try again.
  */
 export async function handleAlert(
   env: Env,
@@ -187,19 +209,25 @@ export async function handleAlert(
     )
       .bind(...[now, "resolved automatically", ch.id, author.userId, ...(alert.key ? [groupKey] : [])])
       .all<{ id: string }>();
-    const msg = await postToChannel(env, ch, author, text, { ...alert, incidentId: closed[0]?.id ?? null });
+    // The message goes last: if it fails, a retry finds nothing left to close and just posts it.
     for (const { id } of closed) {
-      await addEvent(env, id, "resolve", alert.source, eventText(alert, text), eventData(msg?.id ?? null, ctx));
+      await addEvent(env, id, "resolve", alert.source, eventText(alert, text), eventData(null, ctx));
       const r = await getIncident(env, id);
       if (r) await closeReminders(env, r, "resolved automatically");
       await notifyIncident(env, ch.id, id);
     }
+    await postToChannel(env, ch, author, text, { ...alert, incidentId: closed[0]?.id ?? null }).catch((err) => {
+      console.error("Posting a RESOLVED alert failed", err);
+      throw new AlertDeliveryError();
+    });
     return true;
   }
 
   // Critical or warning: open a new incident or fold into the open one, and decide whether this alert
-  // notifies, all in one statement: the values it compares are the ones from before this alert, and
-  // when several arrive at once only one of them gets to notify (its notify_id is stored).
+  // makes a message due, all in one statement: the values it compares are the ones from before this
+  // alert, so when several arrive at once only one of them finds that it does. A message stays due
+  // until it's posted. If a critical alert arrives while a warning's message is due (perhaps being
+  // posted right now), it makes a new one due.
   const { quietMs, renotifyMs } = alertTiming(env);
   const notifyId = crypto.randomUUID();
   const escalates = `(severity = 'warning' AND excluded.severity = 'critical')`;
@@ -207,7 +235,9 @@ export async function handleAlert(
   const stillFiring = `(severity = 'critical' AND status = 'open' AND excluded.last_alert_at - COALESCE(notified_at, opened_at) >= ${renotifyMs}
     AND NOT EXISTS (SELECT 1 FROM pending_alerts p WHERE p.incident_id = incidents.id AND p.acked_at IS NULL
                     AND (p.repeats < ${MAX_REMINDERS} OR excluded.last_alert_at - p.last_notified < ${renotifyMs})))`;
-  const due = `(${escalates} OR (notify IS NULL AND (${recurs} OR ${stillFiring})))`;
+  const worse = `(${escalates} OR (notify_severity = 'warning' AND excluded.severity = 'critical'))`;
+  const unposted = `(notify IS NULL AND message_id IS NULL)`; // left by a version that lost failed posts
+  const due = `(${worse} OR (notify IS NULL AND (message_id IS NULL OR ${recurs} OR ${stillFiring})))`;
   const reopens = `(${escalates} OR (notify IS NULL AND ${recurs}))`;
   const row = await env.DB.prepare(
     `INSERT INTO incidents (id, workspace_id, channel_id, source_id, source_type, source_ref, source_name, group_key, title, severity,
@@ -217,9 +247,9 @@ export async function handleAlert(
      DO UPDATE SET
        alert_count = alert_count + 1,
        last_alert_at = MAX(last_alert_at, excluded.last_alert_at),
-       notify = CASE WHEN ${escalates} THEN 'escalated' WHEN notify IS NOT NULL THEN notify
+       notify = CASE WHEN ${escalates} THEN 'escalated' WHEN notify IS NOT NULL THEN notify WHEN ${unposted} THEN 'opened'
                      WHEN ${recurs} THEN 'recurred' WHEN ${stillFiring} THEN 'still_firing' END,
-       notify_severity = CASE WHEN ${due} THEN excluded.notify_severity ELSE notify_severity END,
+       notify_severity = CASE WHEN ${unposted} AND severity = 'critical' THEN 'critical' WHEN ${due} THEN excluded.notify_severity ELSE notify_severity END,
        notify_id = CASE WHEN ${due} THEN excluded.notify_id ELSE notify_id END,
        severity = CASE WHEN ${escalates} THEN 'critical' ELSE severity END,
        status = CASE WHEN ${reopens} THEN 'open' ELSE status END,
@@ -246,17 +276,63 @@ export async function handleAlert(
     .first<IncidentRow>();
   if (!row) return false;
 
-  if (row.notify && row.notify_id === notifyId) {
-    await postDue(env, ch, author, row, alert, text, ctx);
-  } else if (row.alert_count <= MAX_REPEAT_EVENTS) {
+  const posted = row.notify ? await postDue(env, ch, author, row.id, alert, text, ctx) : false;
+  if (!posted && row.alert_count <= MAX_REPEAT_EVENTS) {
     await addEvent(env, row.id, "repeat", alert.source, eventText(alert, text), eventData(null, ctx));
   }
   if (row.alert_count > 1) await notifyIncident(env, ch.id, row.id);
   return true;
 }
 
-/** Posts the message an incident is due, and records why in its timeline. */
+const CLAIM_MS = 30_000;
+const WAIT_FOR_OTHER_MS = 10_000;
+
+/**
+ * Posts the message an incident is due, and records why in its timeline. When several alerts arrive
+ * together one of them claims the message and the others wait for it, so an alert is only reported as
+ * delivered once its message is in the channel. If the claimant fails, a waiting one takes over; if
+ * none is waiting, the message stays due and the incident's next alert posts it. Throws
+ * AlertDeliveryError if it couldn't be posted; returns false if another request posted it.
+ */
 async function postDue(
+  env: Env,
+  ch: ChannelRow,
+  author: { userId: string; userName: string },
+  incidentId: string,
+  alert: AlertInfo,
+  text: string,
+  ctx: AlertContext,
+): Promise<boolean> {
+  const giveUp = Date.now() + WAIT_FOR_OTHER_MS;
+  for (;;) {
+    const now = Date.now();
+    const row = await env.DB.prepare(
+      `UPDATE incidents SET claimed_until = ?1 WHERE id = ?2 AND notify IS NOT NULL AND status != 'resolved'
+         AND (claimed_until IS NULL OR claimed_until < ?3) RETURNING *`,
+    )
+      .bind(now + CLAIM_MS, incidentId, now)
+      .first<IncidentRow>();
+    if (row) {
+      try {
+        await postClaimed(env, ch, author, row, alert, text, ctx);
+        return true;
+      } catch (err) {
+        console.error("Posting an alert failed", err);
+        await env.DB.prepare(`UPDATE incidents SET claimed_until = NULL WHERE id = ? AND claimed_until = ?`)
+          .bind(incidentId, row.claimed_until)
+          .run()
+          .catch(() => {}); // it runs out by itself
+        throw new AlertDeliveryError();
+      }
+    }
+    const current = await getIncident(env, incidentId);
+    if (!current?.notify || current.status === "resolved") return false;
+    if (Date.now() > giveUp) throw new AlertDeliveryError();
+    await new Promise((r) => setTimeout(r, 200));
+  }
+}
+
+async function postClaimed(
   env: Env,
   ch: ChannelRow,
   author: { userId: string; userName: string },
@@ -265,29 +341,47 @@ async function postDue(
   text: string,
   ctx: AlertContext,
 ): Promise<void> {
-  const kind = row.notify!;
+  // Whatever became due since, an incident with no message yet is only opening now, and one that has
+  // a message isn't.
+  const kind = !row.message_id ? "opened" : row.notify === "opened" ? "escalated" : row.notify!;
   const why =
     kind === "recurred"
       ? `This is back: it was quiet for a while and is firing again (${row.alert_count} alerts so far).`
       : kind === "still_firing"
         ? `Still firing, and nobody has acknowledged it (${row.alert_count} alerts so far).`
         : "";
-  const msg = await postToChannel(env, ch, author, [why, text].filter(Boolean).join("\n\n"), { ...alert, incidentId: row.id }, { remind: kind !== "still_firing" });
-  await env.DB.prepare(
-    `UPDATE incidents SET message_id = COALESCE(?1, message_id), notified_at = ?2, notify = NULL, notify_severity = NULL, notify_id = NULL
-     WHERE id = ?3 AND notify_id = ?4`,
-  )
-    .bind(msg?.id ?? null, Date.now(), row.id, row.notify_id)
-    .run();
-  // The new message has reminders of its own, so an older one's stop.
-  if (msg && kind !== "still_firing") {
-    await env.DB.prepare(`UPDATE pending_alerts SET acked_by = 'replaced by a newer message', acked_at = ? WHERE incident_id = ? AND message_id != ? AND acked_at IS NULL`)
-      .bind(Date.now(), row.id, msg.id)
-      .run();
-  }
-  await addEvent(env, row.id, kind === "opened" ? "alert" : kind, alert.source, eventText(alert, text), eventData(msg?.id ?? null, ctx));
-  if (kind === "opened" && onOpened) {
-    await onOpened(env, { ...row, message_id: msg?.id ?? null }).catch((err) => console.error("onIncidentOpened failed", err));
+  const severity = row.notify_severity ?? alert.severity;
+  // The id was chosen when the message became due, so posting it again after a lost answer finds the
+  // message that's already there instead of adding another.
+  const msg = await postToChannel(
+    env,
+    ch,
+    author,
+    [why, text].filter(Boolean).join("\n\n"),
+    { ...alert, severity, incidentId: row.id },
+    { id: row.notify_id!, remind: kind !== "still_firing" },
+  );
+  const [done] = await env.DB.batch<IncidentRow>([
+    // Something more severe may have become due while this was being posted; that stays due.
+    env.DB.prepare(
+      `UPDATE incidents SET message_id = ?1, notified_at = ?2, claimed_until = NULL,
+         notify = CASE WHEN notify_id = ?1 THEN NULL ELSE notify END,
+         notify_severity = CASE WHEN notify_id = ?1 THEN NULL ELSE notify_severity END,
+         notify_id = CASE WHEN notify_id = ?1 THEN NULL ELSE notify_id END
+       WHERE id = ?3 RETURNING *`,
+    ).bind(msg.id, Date.now(), row.id),
+    eventStatement(env, row.id, kind === "opened" ? "alert" : kind, alert.source, eventText(alert, text), eventData(msg.id, ctx)),
+    // The new message has reminders of its own, so an older one's stop.
+    env.DB.prepare(
+      `UPDATE pending_alerts SET acked_by = 'replaced by a newer message', acked_at = ?1
+       WHERE incident_id = ?2 AND message_id != ?3 AND acked_at IS NULL AND ?4`,
+    ).bind(Date.now(), row.id, msg.id, kind === "still_firing" ? 0 : 1),
+  ]);
+  const incident = done.results[0];
+  // Resolved while the message was on its way: don't keep reminding people about it.
+  if (incident?.status === "resolved") await closeReminders(env, incident, incident.resolved_by ?? "resolved automatically");
+  if (kind === "opened" && incident && onOpened) {
+    await onOpened(env, incident).catch((err) => console.error("onIncidentOpened failed", err));
   }
 }
 
@@ -477,7 +571,6 @@ export async function postIncidentUpdate(env: Env, r: IncidentRow, actor: Actor,
   if (!clean) throw new IncidentError(400, "The update is empty");
   const ch = await channelRow(env, r.channel_id);
   if (!ch) throw new IncidentError(404, "The incident's channel no longer exists");
-  await addEvent(env, r.id, "update", actor.name, clean);
   if (actor.isAgent) {
     // An info alert from the agent: it shows in the channel and is pushed to everyone in it.
     await postToChannel(env, ch, { userId: actor.userId, userName: actor.name }, clean, {
@@ -489,6 +582,7 @@ export async function postIncidentUpdate(env: Env, r: IncidentRow, actor: Actor,
   } else {
     await postToChannel(env, ch, { userId: actor.userId, userName: actor.name }, `**Update on ${r.title}:** ${clean}`);
   }
+  await addEvent(env, r.id, "update", actor.name, clean);
   return summarize(r);
 }
 
@@ -506,16 +600,15 @@ export async function resolveIncident(env: Env, r: IncidentRow, actor: Actor, no
   await closeReminders(env, updated, `resolved by ${by}`);
   const ch = await channelRow(env, r.channel_id);
   if (ch) {
-    if (actor.isAgent) {
-      await postToChannel(env, ch, { userId: actor.userId, userName: actor.name }, clean, {
-        severity: "resolved",
-        title: `Resolved: ${r.title}`.slice(0, 200),
-        source: actor.name,
-        incidentId: r.id,
-      });
-    } else {
-      await postToChannel(env, ch, { userId: actor.userId, userName: actor.name }, `**Resolved ${r.title}**${clean ? `: ${clean}` : ""}`);
-    }
+    const post = actor.isAgent
+      ? postToChannel(env, ch, { userId: actor.userId, userName: actor.name }, clean, {
+          severity: "resolved",
+          title: `Resolved: ${r.title}`.slice(0, 200),
+          source: actor.name,
+          incidentId: r.id,
+        })
+      : postToChannel(env, ch, { userId: actor.userId, userName: actor.name }, `**Resolved ${r.title}**${clean ? `: ${clean}` : ""}`);
+    await post.catch((err) => console.error("Posting the resolution failed", err)); // it is resolved either way
   }
   await notifyIncident(env, r.channel_id, r.id);
   return summarize(updated);

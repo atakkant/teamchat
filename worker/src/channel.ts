@@ -105,7 +105,7 @@ export class ChannelRoom extends DurableObject<Env> {
 
     if (url.pathname === "/post" && req.method === "POST") {
       // Lets clients (or bots/integrations) post over plain HTTP instead of a WebSocket.
-      const body = (await req.json()) as { text: string; attachment?: Attachment | null; alert?: AlertInfo | null; remind?: boolean };
+      const body = (await req.json()) as { text: string; attachment?: Attachment | null; alert?: AlertInfo | null; id?: string; remind?: boolean };
       const userId = req.headers.get("X-User-Id")!;
       const notices: string[] = [];
       const msg = await this.handleSend(
@@ -115,7 +115,7 @@ export class ChannelRoom extends DurableObject<Env> {
         // Only the Worker's own webhook/monitor code can mark a message as an alert.
         userId.startsWith("bot:") ? (body.alert ?? null) : null,
         (text) => notices.push(text),
-        body.remind !== false,
+        { id: userId.startsWith("bot:") && body.alert ? body.id : undefined, remind: body.remind !== false },
       );
       if (msg) return Response.json({ message: msg, notices });
       return notices.length && /too fast|3 times/.test(notices[0])
@@ -211,7 +211,7 @@ export class ChannelRoom extends DurableObject<Env> {
     rawAttachment: unknown,
     alert: AlertInfo | null = null,
     notify: Notify = () => {},
-    remind = true,
+    opts: { id?: string; remind?: boolean } = {},
   ): Promise<ChatMessage | null> {
     const text = (typeof rawText === "string" ? rawText : "").trim().slice(0, MAX_TEXT);
     // People (not bots, which have their own limits) can't flood the channel or keep pinging everyone.
@@ -230,6 +230,7 @@ export class ChannelRoom extends DurableObject<Env> {
     const attachment = rawAttachment ? await this.resolveAttachment(rawAttachment, author.userId) : null;
     if (rawAttachment && !attachment) notify("That file couldn't be attached. Upload it again.");
     if (!text && !attachment && !alert) return null;
+    if (alert && opts.id) return this.postAlertOnce(opts.id, author, text, alert, opts.remind !== false);
 
     const msg = this.store({
       id: crypto.randomUUID(),
@@ -242,8 +243,10 @@ export class ChannelRoom extends DurableObject<Env> {
       createdAt: Date.now(),
     });
     this.broadcast({ type: "message", message: msg });
-    if (alert && author.userId.startsWith("bot:")) await this.trackAlert(msg, author.userId, remind);
-    await this.enqueueNotification(msg);
+    if (alert && author.userId.startsWith("bot:")) {
+      await this.trackAlert(msg, author.userId).catch((err) => console.error("Failed to track alert", err)); // never lose the alert itself
+    }
+    await this.enqueueNotification(msg).catch((err) => console.error("Failed to enqueue notification", err)); // never fail the chat because of push
 
     // Bots (webhooks, monitors) never trigger the AI, so a noisy system can't run up AI costs.
     // AI replies are stored directly (not through handleSend), so AIs never trigger each other either.
@@ -257,6 +260,27 @@ export class ChannelRoom extends DurableObject<Env> {
         else this.ctx.waitUntil(this.runAI(agent));
       }
     }
+    return msg;
+  }
+
+  /**
+   * Posts an incident's message. It throws unless the message is stored, has its reminder and has its
+   * push queued, and the caller posts it again with the same id until it doesn't: what was already
+   * done isn't done twice, so nobody misses the alert and nobody gets it twice.
+   */
+  private async postAlertOnce(id: string, author: SocketInfo, text: string, alert: AlertInfo, remind: boolean): Promise<ChatMessage> {
+    const todo = `undelivered:${id}`;
+    const stored = this.byId(id);
+    if (stored && !this.sql.exec(`SELECT 1 FROM meta WHERE k = ?`, todo).toArray().length) return stored;
+    const msg = stored ?? { id, channelId: this.meta().id, userId: author.userId, userName: author.userName, text, attachment: null, alert, createdAt: Date.now() };
+    if (!stored) {
+      this.sql.exec(`INSERT INTO meta (k, v) VALUES (?, '1')`, todo);
+      this.store(msg);
+      this.broadcast({ type: "message", message: msg });
+    }
+    if (remind) await this.trackAlert(msg, author.userId);
+    await this.enqueueNotification(msg);
+    this.sql.exec(`DELETE FROM meta WHERE k = ?`, todo);
     return msg;
   }
 
@@ -347,47 +371,42 @@ export class ChannelRoom extends DurableObject<Env> {
     });
     this.streams.delete(id);
     this.broadcast({ type: "message", message: msg }); // replaces the streaming bubble on clients
-    await this.enqueueNotification(msg);
+    await this.enqueueNotification(msg).catch((err) => console.error("Failed to enqueue notification", err));
   }
 
   /**
-   * Critical alerts wait in D1 for someone to acknowledge them; the cron re-sends the push until then
-   * (unless remind is false: an incident's slow repeats are one push each).
+   * Critical alerts wait in D1 for someone to acknowledge them; the cron re-sends the push until then.
    * A RESOLVED alert from the same source (and key, if the sender gave one) closes them automatically.
    */
-  private async trackAlert(msg: ChatMessage, sourceId: string, remind: boolean): Promise<void> {
+  private async trackAlert(msg: ChatMessage, sourceId: string): Promise<void> {
     const alert = msg.alert!;
     if (sourceId.startsWith("bot:test:")) return; // test alerts never nag
-    try {
-      if (alert.severity === "critical" && remind) {
-        await this.env.DB.prepare(
-          `INSERT INTO pending_alerts (message_id, channel_id, source_id, alert_key, title, text, source_name, created_at, last_notified, incident_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-          .bind(msg.id, msg.channelId, sourceId, alert.key ?? null, alert.title, msg.text.slice(0, 500), alert.source, msg.createdAt, msg.createdAt, alert.incidentId ?? null)
+    if (alert.severity === "critical") {
+      await this.env.DB.prepare(
+        `INSERT OR IGNORE INTO pending_alerts (message_id, channel_id, source_id, alert_key, title, text, source_name, created_at, last_notified, incident_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+        .bind(msg.id, msg.channelId, sourceId, alert.key ?? null, alert.title, msg.text.slice(0, 500), alert.source, msg.createdAt, msg.createdAt, alert.incidentId ?? null)
+        .run();
+    } else if (alert.severity === "resolved") {
+      const open = alert.key
+        ? await this.env.DB.prepare(
+            `SELECT message_id FROM pending_alerts WHERE channel_id = ? AND source_id = ? AND alert_key = ? AND acked_at IS NULL`,
+          )
+            .bind(msg.channelId, sourceId, alert.key)
+            .all<{ message_id: string }>()
+        : await this.env.DB.prepare(
+            `SELECT message_id FROM pending_alerts WHERE channel_id = ? AND source_id = ? AND acked_at IS NULL`,
+          )
+            .bind(msg.channelId, sourceId)
+            .all<{ message_id: string }>();
+      const ack: AckInfo = { by: "resolved automatically", at: msg.createdAt };
+      for (const { message_id } of open.results) {
+        this.setAck(message_id, ack);
+        await this.env.DB.prepare(`UPDATE pending_alerts SET acked_by = ?, acked_at = ? WHERE message_id = ?`)
+          .bind(ack.by, ack.at, message_id)
           .run();
-      } else if (alert.severity === "resolved") {
-        const open = alert.key
-          ? await this.env.DB.prepare(
-              `SELECT message_id FROM pending_alerts WHERE channel_id = ? AND source_id = ? AND alert_key = ? AND acked_at IS NULL`,
-            )
-              .bind(msg.channelId, sourceId, alert.key)
-              .all<{ message_id: string }>()
-          : await this.env.DB.prepare(
-              `SELECT message_id FROM pending_alerts WHERE channel_id = ? AND source_id = ? AND acked_at IS NULL`,
-            )
-              .bind(msg.channelId, sourceId)
-              .all<{ message_id: string }>();
-        const ack: AckInfo = { by: "resolved automatically", at: msg.createdAt };
-        for (const { message_id } of open.results) {
-          this.setAck(message_id, ack);
-          await this.env.DB.prepare(`UPDATE pending_alerts SET acked_by = ?, acked_at = ? WHERE message_id = ?`)
-            .bind(ack.by, ack.at, message_id)
-            .run();
-        }
       }
-    } catch (err) {
-      console.error("Failed to track alert", err); // never lose the alert itself
     }
   }
 
@@ -432,11 +451,7 @@ export class ChannelRoom extends DurableObject<Env> {
       message,
       onlineUserIds: [...new Set(this.sockets().map((s) => s.info.userId))],
     };
-    try {
-      await this.env.NOTIFY_QUEUE.send(job);
-    } catch (err) {
-      console.error("Failed to enqueue notification", err); // never fail the chat because of push
-    }
+    await this.env.NOTIFY_QUEUE.send(job);
   }
 
   // ---- Storage helpers ----
@@ -458,33 +473,19 @@ export class ChannelRoom extends DurableObject<Env> {
   private recent(limit: number, before = Number.MAX_SAFE_INTEGER): ChatMessage[] {
     const channelId = this.meta().id;
     const rows = this.sql
-      .exec<{
-        id: string;
-        user_id: string;
-        user_name: string;
-        text: string;
-        attachment: string | null;
-        alert: string | null;
-        ack: string | null;
-        created_at: number;
-      }>(
+      .exec<MessageRow>(
         `SELECT id, user_id, user_name, text, attachment, alert, ack, created_at FROM messages
          WHERE created_at < ? ORDER BY seq DESC LIMIT ?`,
         before,
         limit,
       )
       .toArray();
-    return rows.reverse().map((r) => ({
-      id: r.id,
-      channelId,
-      userId: r.user_id,
-      userName: r.user_name,
-      text: r.text,
-      attachment: r.attachment ? validAttachment(JSON.parse(r.attachment)) : null,
-      alert: r.alert ? (JSON.parse(r.alert) as AlertInfo) : null,
-      ack: r.ack ? (JSON.parse(r.ack) as AckInfo) : null,
-      createdAt: r.created_at,
-    }));
+    return rows.reverse().map((r) => toMessage(r, channelId));
+  }
+
+  private byId(id: string): ChatMessage | null {
+    const row = this.sql.exec<MessageRow>(`SELECT id, user_id, user_name, text, attachment, alert, ack, created_at FROM messages WHERE id = ?`, id).toArray()[0];
+    return row ? toMessage(row, this.meta().id) : null;
   }
 
   /** The Worker passes channel metadata on every request; keep it so hibernated wake-ups have it. */
@@ -545,6 +546,31 @@ export class ChannelRoom extends DurableObject<Env> {
     const online = [...seen].map(([userId, userName]) => ({ userId, userName }));
     this.broadcast({ type: "presence", online }, closing);
   }
+}
+
+type MessageRow = {
+  id: string;
+  user_id: string;
+  user_name: string;
+  text: string;
+  attachment: string | null;
+  alert: string | null;
+  ack: string | null;
+  created_at: number;
+};
+
+function toMessage(r: MessageRow, channelId: string): ChatMessage {
+  return {
+    id: r.id,
+    channelId,
+    userId: r.user_id,
+    userName: r.user_name,
+    text: r.text,
+    attachment: r.attachment ? validAttachment(JSON.parse(r.attachment)) : null,
+    alert: r.alert ? (JSON.parse(r.alert) as AlertInfo) : null,
+    ack: r.ack ? (JSON.parse(r.ack) as AckInfo) : null,
+    createdAt: r.created_at,
+  };
 }
 
 /** Messages stored before attachments were checked could hold anything; show only well-formed ones. */

@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { postAlert } from "../../src/alerts";
-import { acknowledgeIncident, autoResolveIncidents, getIncident, summarize } from "../../src/incidents";
+import { postAlert, runMonitors } from "../../src/alerts";
+import { checkHeartbeats } from "../../src/heartbeats";
+import { AlertDeliveryError, acknowledgeIncident, autoResolveIncidents, getIncident, summarize } from "../../src/incidents";
+import { runReminders } from "../../src/notify";
+import { registerTriage } from "../../src/triage";
 import type { Severity } from "../../src/types";
 import { fakeEnv } from "./fake-env";
 
@@ -189,4 +192,170 @@ test("auto-resolve can be turned off", async () => {
   age(f, 30 * DAY);
   await autoResolveIncidents(f.env);
   assert.equal(open(f).length, 1);
+});
+
+// ---------- Failed posts ----------
+
+for (const how of ["throw", "error", "lost"] as const) {
+  test(`a first post that fails (${how}) fails the request; the retry posts exactly one message and opens properly`, async () => {
+    const f = fakeEnv({ ANTHROPIC_API_KEY: "test-key-not-real" });
+    registerTriage();
+    Object.assign(f.failing, { count: 1, how });
+    await assert.rejects(send(f, "DB down", "critical", "db"), AlertDeliveryError);
+    await send(f, "DB down", "critical", "db");
+    await send(f, "DB down", "critical", "db");
+    assert.equal(f.posts.length, 1);
+    const [inc] = open(f);
+    assert.equal(inc.message_id, f.posts[0].id);
+    assert.equal(inc.alert_count, 3);
+    assert.equal(events(f, "alert").length, 1);
+    assert.equal(events(f, "repeat").length, 1);
+    assert.deepEqual(reminders(f).map((r) => r.incident_id), [inc.id]);
+    assert.equal(f.queued.filter((q) => q.body.kind === "triage").length, 1);
+  });
+}
+
+test("a warning that failed to post is posted as critical if that's what arrives next", async () => {
+  const f = fakeEnv();
+  f.failing.count = 1;
+  await assert.rejects(send(f, "Disk 85%", "warning", "disk"));
+  await send(f, "Disk 99%", "critical", "disk");
+  assert.deepEqual(f.posts.map((p) => p.alert!.severity), ["critical"]);
+  assert.equal(events(f, "alert").length, 1);
+  // The other way round: the critical alert nobody saw isn't downgraded by the warning after it.
+  f.failing.count = 1;
+  await assert.rejects(send(f, "API 5xx", "critical", "api"));
+  await send(f, "API slow", "warning", "api");
+  assert.equal(f.posts.at(-1)!.alert!.severity, "critical");
+});
+
+test("an escalation or a recurrence that fails to post is retried too", async () => {
+  const f = fakeEnv();
+  await send(f, "Disk 85%", "warning", "disk");
+  f.failing.count = 1;
+  await assert.rejects(send(f, "Disk 99%", "critical", "disk"));
+  await send(f, "Disk 99%", "critical", "disk");
+  assert.deepEqual(f.posts.map((p) => p.alert!.severity), ["warning", "critical"]);
+  assert.equal(events(f, "escalated").length, 1);
+  age(f, 3 * DAY);
+  f.failing.count = 1;
+  await assert.rejects(send(f, "Disk 99%", "critical", "disk"));
+  await send(f, "Disk 99%", "critical", "disk");
+  assert.equal(f.posts.length, 3);
+  assert.equal(events(f, "recurred").length, 1);
+});
+
+test("two alerts racing: one message; if the first one's post fails, the other posts it", async () => {
+  const f = fakeEnv();
+  await Promise.all([1, 2, 3].map(() => send(f, "DB down", "critical", "db")));
+  assert.equal(f.posts.length, 1);
+  assert.equal(events(f, "alert").length, 1);
+  f.failing.count = 1;
+  const results = await Promise.allSettled([1, 2, 3].map(() => send(f, "API down", "critical", "api")));
+  assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "fulfilled", "rejected"]);
+  assert.equal(f.posts.length, 2);
+});
+
+test("a warning and a critical racing: the critical one is never swallowed", async () => {
+  const f = fakeEnv();
+  await Promise.all([send(f, "Disk", "warning", "disk"), send(f, "Disk", "critical", "disk")]);
+  assert.equal(f.posts.at(-1)!.alert!.severity, "critical");
+  assert.equal(reminders(f).length, 1);
+});
+
+test("an incident left without a message by an older version is posted by its next alert", async () => {
+  const f = fakeEnv();
+  await send(f, "DB down", "critical", "db");
+  f.sql(`UPDATE incidents SET message_id = NULL, notified_at = NULL`);
+  await send(f, "DB down", "warning", "db");
+  assert.equal(f.posts.length, 2);
+  assert.equal(f.posts[1].alert!.severity, "critical");
+});
+
+test("an incident whose message was never posted isn't resolved automatically", async () => {
+  const f = fakeEnv();
+  f.failing.count = 1;
+  await assert.rejects(send(f, "DB down", "critical", "db"));
+  age(f, 2 * DAY);
+  await autoResolveIncidents(f.env);
+  assert.equal(open(f).length, 1);
+});
+
+test("a failed RESOLVED message fails the request, but its incidents are closed", async () => {
+  const f = fakeEnv();
+  await send(f, "DB down", "critical", "db");
+  f.failing.count = 1;
+  await assert.rejects(send(f, "ok", "resolved", "db"));
+  assert.equal(open(f).length, 0);
+  assert.equal(reminders(f).length, 0);
+  await send(f, "ok", "resolved", "db");
+  assert.equal(f.posts.at(-1)!.alert!.severity, "resolved");
+});
+
+// ---------- Monitors, heartbeats and reminders on the cron ----------
+
+const monitor = (f: Fake, id: string) =>
+  f.sql(`INSERT INTO monitors (id, channel_id, name, url, status, fail_count, created_by, created_at) VALUES (?, 'prod', ?, ?, 'up', 1, 'u1', 0)`, id, id, `https://${id}.example/`);
+const status = (f: Fake, table: string, id: string) => f.sql(`SELECT status FROM ${table} WHERE id = ?`, id)[0].status;
+const check = (ok: boolean) => async () => ({ ok, error: ok ? null : "HTTP 500", latency: 5 });
+
+test("a monitor whose DOWN alert can't be posted tries again on the next run, and doesn't stop the others", async () => {
+  const f = fakeEnv();
+  monitor(f, "a");
+  monitor(f, "b");
+  f.failing.count = 1;
+  await runMonitors(f.env, check(false));
+  assert.deepEqual([status(f, "monitors", "a"), status(f, "monitors", "b")].sort(), ["down", "up"]);
+  assert.equal(f.posts.length, 1);
+  await runMonitors(f.env, check(false));
+  await runMonitors(f.env, check(false));
+  assert.deepEqual(f.posts.map((p) => p.alert!.title).sort(), ["a is DOWN", "b is DOWN"]);
+  // Recovery is retried the same way.
+  f.failing.count = 1;
+  await runMonitors(f.env, check(true));
+  await runMonitors(f.env, check(true));
+  assert.equal(f.posts.filter((p) => p.alert!.severity === "resolved").length, 2);
+  assert.equal(open(f).length, 0);
+});
+
+test("a check that throws doesn't stop the other monitors", async () => {
+  const f = fakeEnv();
+  monitor(f, "a");
+  monitor(f, "b");
+  await runMonitors(f.env, async (url) => {
+    if (url.includes("//a.")) throw new Error("boom");
+    return { ok: false, error: "HTTP 500", latency: 5 };
+  });
+  assert.deepEqual(f.posts.map((p) => p.alert!.title), ["b is DOWN"]);
+});
+
+test("a heartbeat whose alert can't be posted tries again on the next run, and doesn't stop the others", async () => {
+  const f = fakeEnv();
+  for (const id of ["a", "b"]) {
+    f.sql(`INSERT INTO heartbeats (id, token_hash, channel_id, name, period_sec, grace_sec, status, created_by, created_at) VALUES (?, ?, 'prod', ?, 60, 60, 'new', 'u1', 0)`, id, id, id);
+  }
+  f.failing.count = 1;
+  await checkHeartbeats(f.env);
+  assert.deepEqual([status(f, "heartbeats", "a"), status(f, "heartbeats", "b")].sort(), ["late", "new"]);
+  await checkHeartbeats(f.env);
+  await checkHeartbeats(f.env);
+  assert.deepEqual(f.posts.map((p) => p.alert!.title).sort(), ["a missed its check-in", "b missed its check-in"]);
+});
+
+test("a reminder that can't be queued is sent on the next run, and doesn't stop the others", async () => {
+  const f = fakeEnv();
+  await send(f, "A", "critical", "a");
+  await send(f, "B", "critical", "b");
+  age(f, 6 * MIN);
+  const queue = f.env.NOTIFY_QUEUE as unknown as { send: (b: unknown) => Promise<void> };
+  const real = queue.send;
+  let fail = true;
+  queue.send = async (b) => {
+    if (fail) throw ((fail = false), new Error("queue is down"));
+    return real(b);
+  };
+  await runReminders(f.env);
+  assert.equal(f.queued.length, 1);
+  await runReminders(f.env);
+  assert.deepEqual(f.queued.map((q) => q.body.message.alert.title).sort(), ["A", "B"]);
 });

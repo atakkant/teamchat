@@ -23,6 +23,7 @@ import {
   tokenUpdate,
 } from "./agent-api";
 import {
+  AlertDeliveryError,
   IncidentError,
   acknowledgeIncident,
   autoResolveIncidents,
@@ -1594,6 +1595,7 @@ export default {
       res = await route(req, env);
     } catch (err) {
       if (err instanceof HttpError) res = json({ error: err.message }, err.status);
+      else if (err instanceof AlertDeliveryError) res = json({ error: err.message }, 503);
       else {
         console.error(err);
         res = json({ error: "Internal error" }, 500);
@@ -1610,6 +1612,8 @@ export default {
   },
 
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(Promise.all([runMonitors(env), checkHeartbeats(env), runReminders(env), cleanupLimits(env), autoResolveIncidents(env)]));
+    const jobs = { runMonitors, checkHeartbeats, runReminders, cleanupLimits, autoResolveIncidents };
+    // Each on its own: one failing must not cut the others short.
+    ctx.waitUntil(Promise.all(Object.entries(jobs).map(([name, job]) => job(env).catch((err) => console.error(`${name} failed`, err)))));
   },
 } satisfies ExportedHandler<Env, NotifyJob>;
