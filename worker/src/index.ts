@@ -48,6 +48,8 @@ import {
   validateRoute,
   verifyAckToken,
 } from "./phone";
+import { otpauthUri } from "./totp";
+import { disableTwoStep, enableTwoStep, startTwoStep, twoStepStatus, useTwoStepCode } from "./two-step";
 import { endpointProblem, sendWebPush, vapidKeys } from "./webpush";
 
 registerTriage();
@@ -353,9 +355,23 @@ async function refundInvite(env: Env, id: string) {
   await env.DB.prepare(`UPDATE invites SET uses = uses - 1 WHERE id = ? AND uses > 0`).bind(id).run();
 }
 
-async function sessionResponse(env: Env, req: Request, user: { id: string; name: string; email: string }) {
+async function sessionResponse(env: Env, req: Request, user: { id: string; name: string; email: string }, extra: Record<string, unknown> = {}) {
   const token = await createSession(env, user.id, deviceLabel(req));
-  return json({ token, user });
+  return json({ token, user, ...extra });
+}
+
+const TWO_STEP_ATTEMPTS = "Too many codes tried. Wait an hour and try again.";
+/** Every try counts, right or wrong, so simultaneous guesses can't slip under the limit. */
+async function tryTwoStepCode(env: Env, userId: string, code: string) {
+  await limit(env, `two-step:${userId}`, 20, 3600_000, TWO_STEP_ATTEMPTS);
+  return useTwoStepCode(env, userId, code);
+}
+
+async function requirePassword(env: Env, userId: string, password: unknown) {
+  const row = await env.DB.prepare(`SELECT password_hash FROM users WHERE id = ?`).bind(userId).first<{ password_hash: string }>();
+  if (!row || !(await verifyPassword(typeof password === "string" ? password : "", row.password_hash))) {
+    throw new HttpError(400, "Your current password is wrong");
+  }
 }
 
 /** This server's name, so several TeamChat servers can be told apart. */
@@ -441,7 +457,7 @@ async function route(req: Request, env: Env): Promise<Response> {
   }
 
   if (path === "/api/auth/login" && method === "POST") {
-    const { email, password } = await body<{ email: string; password: string }>(req);
+    const { email, password, code } = await body<{ email: string; password: string; code?: string }>(req);
     const cleanEmail = (email ?? "").trim().toLowerCase();
     const tooMany = "Too many sign-in attempts. Wait 15 minutes and try again.";
     const ip = clientIp(req);
@@ -463,7 +479,15 @@ async function route(req: Request, env: Env): Promise<Response> {
       for (const f of failKeys) await hit(env, f.key, f.max, f.window);
       throw new HttpError(401, "Wrong email or password");
     }
-    return sessionResponse(env, req, { id: user.id, name: user.name, email: user.email });
+    const account = { id: user.id, name: user.name, email: user.email };
+    if (!(await twoStepStatus(env, user.id)).enabled) return sessionResponse(env, req, account);
+    // Only someone who knows the password gets this far, so asking for the code tells nobody else anything.
+    if (typeof code !== "string" || !code.trim()) {
+      return json({ error: "This account uses two-step sign-in. Sign in with the web app, which asks for the code.", twoStep: true }, 401);
+    }
+    const used = await tryTwoStepCode(env, user.id, code);
+    if (!used) return json({ error: "That code is wrong or was already used. Wait for the next one and try again.", twoStep: true }, 401);
+    return sessionResponse(env, req, account, used === "recovery" ? { recoveryCodesLeft: (await twoStepStatus(env, user.id)).recoveryCodesLeft } : {});
   }
 
   // One-time reset link from `npm run reset-owner-password` (made with Cloudflare account access).
@@ -475,18 +499,21 @@ async function route(req: Request, env: Env): Promise<Response> {
     const now = Date.now();
     // Claim the link atomically, so it can only ever be used once.
     const claimed = await env.DB.prepare(
-      `UPDATE password_resets SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? RETURNING user_id`,
+      `UPDATE password_resets SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? RETURNING user_id, clear_two_step`,
     )
       .bind(now, await sha256Hex(token), now)
-      .first<{ user_id: string }>();
+      .first<{ user_id: string; clear_two_step: number }>();
     if (!claimed) throw new HttpError(400, "This reset link has expired or was already used. Make a new one.");
     const user = await env.DB.prepare(`SELECT id, name, email FROM users WHERE id = ?`).bind(claimed.user_id).first<{ id: string; name: string; email: string }>();
     if (!user) throw new HttpError(400, "That account no longer exists");
     await env.DB.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).bind(await hashPassword(password), user.id).run();
+    if (claimed.clear_two_step) await disableTwoStep(env, user.id);
     // Everyone who was signed in as this person is signed out, then this browser is signed in.
     await revokeAllSessions(env, user.id);
     await kickSessions(env, user.id, {});
     await env.DB.prepare(`DELETE FROM password_resets WHERE user_id = ? OR expires_at < ?`).bind(user.id, now).run();
+    // The link replaces a forgotten password, not the second step.
+    if ((await twoStepStatus(env, user.id)).enabled) return json({ ok: true, twoStep: true });
     return sessionResponse(env, req, user);
   }
 
@@ -632,15 +659,43 @@ async function route(req: Request, env: Env): Promise<Response> {
     const { current, password } = await body<{ current: string; password: string }>(req);
     await limit(env, `password-change:${me.sub}`, 10, 3600_000, "Too many attempts. Try again in an hour.");
     if (typeof password !== "string" || password.length < 8) throw new HttpError(400, "Password must be at least 8 characters");
-    const row = await env.DB.prepare(`SELECT password_hash FROM users WHERE id = ?`).bind(me.sub).first<{ password_hash: string }>();
-    if (!row || !(await verifyPassword(typeof current === "string" ? current : "", row.password_hash))) {
-      throw new HttpError(400, "Your current password is wrong");
-    }
+    await requirePassword(env, me.sub, current);
     await env.DB.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).bind(await hashPassword(password), me.sub).run();
     // Whoever knew the old password is signed out everywhere else.
     const revoked = await revokeAllSessions(env, me.sub, me.sid);
     await kickSessions(env, me.sub, { keepSession: me.sid });
     return json({ ok: true, revoked });
+  }
+
+  // ---------- Two-step sign-in (each person decides for their own account) ----------
+  if (path === "/api/auth/two-step" && method === "GET") return json(await twoStepStatus(env, me.sub));
+
+  // Turning it on or off needs the password, so someone at your unlocked screen can't do it.
+  if (path === "/api/auth/two-step/setup" && method === "POST") {
+    await limit(env, `password-change:${me.sub}`, 10, 3600_000, "Too many attempts. Try again in an hour.");
+    const { password } = await body<{ password: string }>(req);
+    await requirePassword(env, me.sub, password);
+    const secret = await startTwoStep(env, me.sub);
+    if (!secret) throw new HttpError(409, "Two-step sign-in is already on");
+    const user = await env.DB.prepare(`SELECT email FROM users WHERE id = ?`).bind(me.sub).first<{ email: string }>();
+    return json({ secret, uri: otpauthUri(secret, appName(env), user?.email ?? me.name) });
+  }
+
+  if (path === "/api/auth/two-step/enable" && method === "POST") {
+    const { code } = await body<{ code: string }>(req);
+    await limit(env, `two-step:${me.sub}`, 20, 3600_000, TWO_STEP_ATTEMPTS);
+    const recoveryCodes = await enableTwoStep(env, me.sub, code);
+    if (!recoveryCodes) throw new HttpError(400, "That code is wrong. Check that your phone's clock is right, and use the newest code.");
+    return json({ recoveryCodes });
+  }
+
+  if (path === "/api/auth/two-step/disable" && method === "POST") {
+    await limit(env, `password-change:${me.sub}`, 10, 3600_000, "Too many attempts. Try again in an hour.");
+    const { password, code } = await body<{ password: string; code: string }>(req);
+    await requirePassword(env, me.sub, password);
+    if (!(await tryTwoStepCode(env, me.sub, code))) throw new HttpError(400, "That code is wrong or was already used");
+    await disableTwoStep(env, me.sub);
+    return json({ ok: true });
   }
 
   if (path === "/api/auth/sessions" && method === "GET") {

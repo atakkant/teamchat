@@ -1,5 +1,6 @@
 // TeamChat web client — plain JS, no build step.
 import { renderMarkdown, setMentionNames } from "./markdown.js";
+import { qrSvg } from "./qr.js";
 const $ = (id) => document.getElementById(id);
 const state = {
   token: localStorage.getItem("token"),
@@ -37,7 +38,7 @@ async function api(path, opts = {}) {
   const res = await fetch(path, { ...opts, headers });
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && state.token) clearSession(); // signed out elsewhere, or the session expired
-  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (${res.status})`), { data });
   return data;
 }
 
@@ -75,6 +76,17 @@ function setSignupMode(on) {
       : "Create your account with your invite"
     : "Sign in to your team";
   $("auth-toggle").textContent = on ? "Have an account? Sign in" : "Have an invite? Create an account";
+  askForCode(false);
+}
+/** Shows the field for the second step, once the server has asked for a code. */
+function askForCode(on) {
+  const field = $("code-field");
+  const input = field.querySelector("input");
+  if (on === !field.classList.contains("hidden")) return on && input.select();
+  field.classList.toggle("hidden", !on);
+  input.required = on;
+  input.value = "";
+  if (on) input.focus();
 }
 $("auth-toggle").onclick = () => setSignupMode(!signupMode);
 
@@ -104,6 +116,7 @@ async function showAuth() {
 $("auth-form").onsubmit = async (e) => {
   e.preventDefault();
   const f = new FormData(e.target);
+  const hadCode = !!f.get("code");
   $("auth-error").textContent = "";
   try {
     const data = await api(signupMode ? "/api/auth/signup" : "/api/auth/login", {
@@ -115,9 +128,16 @@ $("auth-form").onsubmit = async (e) => {
     localStorage.setItem("token", data.token);
     localStorage.setItem("user", JSON.stringify(data.user));
     if (signupMode) clearInviteFromUrl(); // the invite was used to sign up
+    askForCode(false);
+    if (data.recoveryCodesLeft !== undefined) {
+      const n = data.recoveryCodesLeft;
+      ui.toast(`Recovery code used. ${n} left.${n < 3 ? " Make new ones under Two-step sign-in." : ""}`);
+    }
     start();
   } catch (err) {
-    $("auth-error").textContent = err.message;
+    if (err.data?.twoStep) askForCode(true);
+    // The first time, the field that appears says enough.
+    $("auth-error").textContent = err.data?.twoStep && !hadCode ? "" : err.message;
   }
 };
 function clearSession() {
@@ -1353,6 +1373,75 @@ $("change-password").onclick = async () => {
     }
   }
 };
+
+// ---------- Two-step sign-in ----------
+function twoStepView(view) {
+  for (const v of ["off", "setup", "codes", "on"]) $(`two-step-${v}`).classList.toggle("hidden", v !== view);
+}
+async function loadTwoStep() {
+  const { enabled, recoveryCodesLeft } = await api("/api/auth/two-step");
+  $("two-step-left").textContent = `You have ${recoveryCodesLeft} recovery code${recoveryCodesLeft === 1 ? "" : "s"} left.`;
+  twoStepView(enabled ? "on" : "off");
+}
+$("open-two-step").onclick = () =>
+  attempt(async () => {
+    await loadTwoStep();
+    $("two-step-dialog").showModal();
+  });
+$("two-step-close").onclick = () => $("two-step-dialog").close();
+$("two-step-dialog").addEventListener("close", () => {
+  // Don't leave the secret or the codes in the page.
+  $("two-step-qr").replaceChildren();
+  $("two-step-key").textContent = "";
+  $("two-step-code-list").textContent = "";
+  $("two-step-copy-status").textContent = "";
+  $("two-step-setup").reset();
+});
+$("two-step-start").onclick = () =>
+  attempt(async () => {
+    const v = await ui.form({
+      title: "Turn on two-step sign-in",
+      fields: [{ name: "password", label: "Your password", type: "password", autocomplete: "current-password" }],
+      submit: "Continue",
+    });
+    if (!v) return;
+    const { secret, uri } = await api("/api/auth/two-step/setup", { method: "POST", json: { password: v.password } });
+    $("two-step-qr").replaceChildren(qrSvg(uri));
+    $("two-step-key").textContent = secret.match(/.{1,4}/g).join(" ");
+    $("two-step-error").textContent = "";
+    twoStepView("setup");
+    $("two-step-setup").elements.code.focus();
+  });
+$("two-step-setup").onsubmit = async (e) => {
+  e.preventDefault();
+  $("two-step-error").textContent = "";
+  try {
+    const { recoveryCodes } = await api("/api/auth/two-step/enable", { method: "POST", json: { code: e.target.elements.code.value } });
+    $("two-step-code-list").textContent = recoveryCodes.join("\n");
+    twoStepView("codes");
+  } catch (err) {
+    $("two-step-error").textContent = err.message;
+  }
+};
+$("two-step-copy").onclick = () => copyText($("two-step-code-list").textContent, $("two-step-copy-status"));
+$("two-step-stop").onclick = () =>
+  attempt(async () => {
+    const v = await ui.form({
+      title: "Turn off two-step sign-in",
+      text: "Signing in will only need your password again.",
+      fields: [
+        { name: "password", label: "Your password", type: "password", autocomplete: "current-password" },
+        { name: "code", label: "Code from your authenticator app", placeholder: "6 digits, or a recovery code", autocomplete: "one-time-code" },
+      ],
+      submit: "Turn off",
+      danger: true,
+    });
+    if (!v) return;
+    await api("/api/auth/two-step/disable", { method: "POST", json: v });
+    ui.toast("Two-step sign-in is off.");
+    await loadTwoStep();
+  });
+
 $("revoke-others").onclick = async () => {
   const { revoked } = await api("/api/auth/sessions/revoke-others", { method: "POST" });
   $("sessions-status").textContent = `Signed out ${revoked} other session${revoked === 1 ? "" : "s"}.`;
@@ -1436,6 +1525,15 @@ function showReset() {
     }
     try {
       const data = await api("/api/auth/reset", { method: "POST", json: { token: resetToken, password: f.password.value } });
+      if (data.twoStep) {
+        // The password is changed, but signing in still needs a code.
+        localStorage.removeItem("token");
+        localStorage.removeItem("user");
+        state.token = null;
+        $("reset-dialog").close();
+        ui.toast("Password changed. Sign in with it and a code from your authenticator app.");
+        return showAuth();
+      }
       localStorage.setItem("token", data.token);
       localStorage.setItem("user", JSON.stringify(data.user));
       location.reload();

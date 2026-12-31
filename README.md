@@ -275,6 +275,17 @@ Then ask the agent something like *"Check TeamChat for open incidents and invest
 - In a channel, a person can send up to 20 messages in 10 seconds and use `@channel`/`@here`/`@everyone` 3 times in 10 minutes. AI replies have a server-wide daily ceiling (`AI_LIMIT_SERVER_PER_DAY`) on top of the per-person and per-workspace quotas.
 - Opening someone's invite link while signed in asks before joining their workspace.
 
+### Two-step sign-in
+
+Each person can turn on **Two-step sign-in** for their own account (web sidebar, account menu). After the password, signing in then also needs a 6-digit code from an authenticator app.
+
+- Turning it on needs your password and a first code from the app. You then get **ten recovery codes**, each good for one sign-in if you lose your phone. They're shown once.
+- A code works once, and 20 tries an hour are allowed per account.
+- The secret is sealed with a key derived from `JWT_SECRET`, and only hashes of the recovery codes are stored. If you change `JWT_SECRET`, the app's codes stop working: sign in with a recovery code, then turn two-step sign-in off and on again.
+- The QR code is drawn in your browser. Nothing is sent to a QR code service.
+- Devices that are already signed in stay signed in.
+- **The Android app can't ask for the code yet.** It keeps working where it's already signed in. For a new phone, use the [web app](#phone-alerts-without-the-app-web-push-ntfy-telegram), which can be installed and has push notifications.
+
 ### Locked out? Reset the owner password
 
 There's no email, so "forgot password" works through your Cloudflare account instead. From `worker/`, signed in to Wrangler:
@@ -283,12 +294,13 @@ There's no email, so "forgot password" works through your Cloudflare account ins
 npm run reset-owner-password
 ```
 
-It prints a one-time link (`https://your-server/#reset=…`). Open it, choose a new password, and you're signed in. If there are several owners, add `-- --email you@example.com`; if it can't tell your server's address, add `-- --url https://your-server`. For a local dev server, add `-- --local`.
+It prints a one-time link (`https://your-server/#reset=…`). Open it, choose a new password, and you're signed in (with two-step sign-in on, you still need a code). If there are several owners, add `-- --email you@example.com`; if it can't tell your server's address, add `-- --url https://your-server`. For a local dev server, add `-- --local`.
 
 - Only someone who can run Wrangler against your Cloudflare account can make a link. The database stores only a SHA-256 hash of it.
 - A link works **once** and for **one hour**. Using it signs that account out everywhere and clears its other links.
 - Owners and admins can still help other people: remove and re-invite them, or (for owners) run the script with their email if they're an owner too.
 - Reset attempts are rate-limited (20 per 15 minutes per IP).
+- **Lost the phone and the recovery codes?** Add `-- --turn-off-two-step --email you@example.com`. It works for anyone's account, not only owners. Two-step sign-in is turned off when the link is used.
 
 ## Tests
 
