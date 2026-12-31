@@ -408,6 +408,12 @@ The first use of a channel fixes the choice. On a server that already has accoun
 
 This covers what TeamChat stores: accounts, messages, files, alerts and incidents. It doesn't cover the Worker itself (it runs close to whoever calls it), its logs or the notification queue, and notifications leave through the push service, ntfy or Telegram you choose. `wrangler dev` can't store channels in a jurisdiction, so leave the setting empty for local development.
 
+### Watch TeamChat itself
+
+`GET /api/health` answers `200` while the job that runs every minute (monitors, heartbeats, reminders) is working, and `503` if it hasn't finished without errors for five minutes. It needs no sign-in and contains no private data.
+
+Check it from somewhere that doesn't depend on Cloudflare. [`examples/health-check/teamchat-health.yml`](examples/health-check/teamchat-health.yml) is a GitHub workflow that does it twice an hour and emails you when it fails. GitHub may start scheduled workflows late, and it stops them in public repositories without activity for 60 days, so treat it as a safety net, not as a second alarm. The check doesn't notice a push service that is down: send yourself a test alert now and then.
+
 ## Mobile app
 
 The app works with any TeamChat server: the sign-in screen has a **Server** field, and pasting

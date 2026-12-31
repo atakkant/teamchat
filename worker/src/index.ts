@@ -1,6 +1,7 @@
 import { bearerToken, hashPassword, signValue, verifyPassword, verifyValue } from "./auth";
 import { InvalidAlertJson, checkUrl, monitorUrlProblem, newToken, parseAlertPayload, postAlert, runMonitors, sha256Hex } from "./alerts";
 import { channelStub } from "./channel-storage";
+import { health, recordCronRun } from "./health";
 import { checkHeartbeats, recordPing } from "./heartbeats";
 import { cleanupLimits, hit, isLimited } from "./limits";
 import { handleNotifyBatch, runReminders } from "./notify";
@@ -397,6 +398,12 @@ async function route(req: Request, env: Env): Promise<Response> {
   const path = url.pathname;
   const method = req.method;
   let m: RegExpMatchArray | null;
+
+  // For something outside Cloudflare to check that TeamChat itself is working (see health.ts).
+  if (path === "/api/health" && (method === "GET" || method === "HEAD")) {
+    const h = await health(env);
+    return Response.json(h, { status: h.ok ? 200 : 503, headers: { "Cache-Control": "no-store" } });
+  }
 
   // ---------- Auth ----------
   if (path === "/api/auth/config" && method === "GET") {
@@ -1704,6 +1711,16 @@ export default {
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     const jobs = { runMonitors, checkHeartbeats, runReminders, cleanupLimits, autoResolveIncidents };
     // Each on its own: one failing must not cut the others short.
-    ctx.waitUntil(Promise.all(Object.entries(jobs).map(([name, job]) => job(env).catch((err) => console.error(`${name} failed`, err)))));
+    ctx.waitUntil(
+      Promise.all(
+        Object.entries(jobs).map(([name, job]) =>
+          job(env).then(
+            () => true,
+            (err) => (console.error(`${name} failed`, err), false),
+          ),
+        ),
+        // /api/health reports trouble when no run has gone well for a few minutes.
+      ).then((ok) => (ok.every(Boolean) ? recordCronRun(env) : undefined)),
+    );
   },
 } satisfies ExportedHandler<Env, QueueJob>;
