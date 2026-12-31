@@ -1735,6 +1735,33 @@ if ("serviceWorker" in navigator) {
   });
 }
 
+// ---------- Install app ----------
+// Chrome and Edge offer to install the web app through an event. Safari on iPhone and iPad only has its own menu.
+let installPrompt = null;
+const isInstalled = () => matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+const isIos = /iPhone|iPad/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const showInstall = () => $("install-app").classList.toggle("hidden", isInstalled() || !(installPrompt || isIos));
+window.addEventListener("beforeinstallprompt", (e) => {
+  e.preventDefault(); // use the button in the account menu instead of the browser's own banner
+  installPrompt = e;
+  showInstall();
+});
+window.addEventListener("appinstalled", () => {
+  installPrompt = null;
+  $("install-app").classList.add("hidden");
+});
+$("install-app").onclick = async () => {
+  if (!installPrompt) {
+    await ui.confirm("Install the app", "In Safari, tap Share, then Add to Home Screen. Open it from there and turn on Phone alerts to get notifications.");
+    return;
+  }
+  const prompt = installPrompt;
+  installPrompt = null; // a prompt can only be used once; the browser sends another if you cancel
+  await prompt.prompt();
+  showInstall();
+};
+showInstall();
+
 /** "#open=<workspace>:<channel>" (from a notification) opens that channel. */
 function openFromHash() {
   const m = location.hash.match(/open=([\w-]*):([\w-]+)/);
