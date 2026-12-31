@@ -13,6 +13,7 @@
 #   DISK_WARN=90  DISK_CRIT=97    disk usage % per filesystem
 #   MEM_WARN=10               alert when available memory drops below this %
 #   SERVER_NAME=...           name used in alerts (default: hostname)
+#   SEND_LOGS=yes             "no" leaves log lines out of alerts (they can contain personal data)
 # Usage: teamchat-agent [--test]
 set -uo pipefail
 
@@ -26,6 +27,7 @@ DISK_CRIT="${DISK_CRIT:-97}"
 MEM_WARN="${MEM_WARN:-10}"
 SERVICES="${SERVICES:-}"
 CONTAINERS="${CONTAINERS:-}"
+SEND_LOGS="${SEND_LOGS:-yes}"
 mkdir -p "$STATE_DIR"
 # One run at a time: overlapping runs would both see "new problem" and post it twice.
 if command -v flock >/dev/null; then
@@ -72,7 +74,15 @@ fi
 ISSUES=$(mktemp); trap 'rm -f "$ISSUES"' EXIT
 oneline() { printf '%s' "$1" | tr '\t\n\r' '   '; }
 issue() { printf '%s\t%s\t%s\t%s\n' "$1" "$SERVER_NAME:$(oneline "$2")" "$(oneline "$3")" "$(oneline "$4")" >> "$ISSUES"; }
-logs_for() { command -v journalctl >/dev/null && journalctl -u "$1" -n 8 --no-pager -o cat 2>/dev/null | tail -c 1500; }
+# Only an exact "yes" sends log lines, so a typing mistake keeps them on the server.
+logs_for() {
+  [ "$SEND_LOGS" = yes ] || { printf 'To see why, run on the server: journalctl -u %s -n 50' "$1"; return; }
+  command -v journalctl >/dev/null && journalctl -u "$1" -n 8 --no-pager -o cat 2>/dev/null | tail -c 1500
+}
+container_logs() {
+  [ "$SEND_LOGS" = yes ] || { printf 'To see why, run on the server: docker logs --tail 50 %s' "$1"; return; }
+  docker logs --tail 8 "$1" 2>&1 | tail -c 1500
+}
 
 if command -v systemctl >/dev/null; then
   for s in $SERVICES; do
@@ -90,16 +100,16 @@ if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
   while read -r name state health; do
     [ -n "$name" ] || continue
     if [ "$state" = "restarting" ]; then
-      issue critical "container:$name" "Container $name keeps restarting on $SERVER_NAME" "$(docker logs --tail 8 "$name" 2>&1 | tail -c 1500)"
+      issue critical "container:$name" "Container $name keeps restarting on $SERVER_NAME" "$(container_logs "$name")"
     elif [ "$health" = "unhealthy" ]; then
-      issue critical "container:$name" "Container $name is unhealthy on $SERVER_NAME" "$(docker logs --tail 8 "$name" 2>&1 | tail -c 1500)"
+      issue critical "container:$name" "Container $name is unhealthy on $SERVER_NAME" "$(container_logs "$name")"
     fi
   done < <(docker ps -a --format '{{.Names}} {{.State}} {{.Status}}' 2>/dev/null \
            | awk '{h="ok"; if ($0 ~ /\(unhealthy\)/) h="unhealthy"; print $1, $2, h}')
   for c in $CONTAINERS; do
     st=$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null | head -1); st=${st:-missing}
     case "$st" in running|restarting) ;; *)
-      issue critical "container:$c" "Container $c is $st on $SERVER_NAME" "$(docker logs --tail 8 "$c" 2>&1 | tail -c 1500)" ;;
+      issue critical "container:$c" "Container $c is $st on $SERVER_NAME" "$(container_logs "$c")" ;;
     esac
   done
 fi

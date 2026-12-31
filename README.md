@@ -428,6 +428,8 @@ curl -fsSL https://YOUR-WORKER/agent/install.sh | sudo SERVICES='nginx postgresq
 
 It asks for the heartbeat and webhook URLs, so they stay out of your shell history and the process list. (For unattended installs, pass `HEARTBEAT_URL='…' WEBHOOK_URL='…'` the same way as `SERVICES`.) It only downloads the agent over HTTPS.
 
+**Logs can contain personal data.** With `SEND_LOGS=no` (passed like `SERVICES`), alerts name the problem and the command that shows its logs, but no log line leaves the server.
+
 Settings live in `/etc/teamchat-agent.conf`. Run `teamchat-agent --test` to send a test alert.
 
 Treat a webhook URL like a password: anyone who has it can post to the channel. If one leaks, delete it in ⚙ and create a new one.
