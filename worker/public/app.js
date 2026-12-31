@@ -41,6 +41,16 @@ async function api(path, opts = {}) {
   return data;
 }
 
+// The server's own name (APP_NAME) comes with the web app manifest, which phones also read it from.
+fetch("/manifest.webmanifest")
+  .then((r) => r.json())
+  .then(({ name }) => {
+    if (!name) return;
+    document.title = name;
+    $("app-name").textContent = name;
+  })
+  .catch(() => {}); // keeps the default name
+
 // ---------- Auth ----------
 // Invite links look like https://…/#invite=CODE. The code is in the #fragment and is only ever sent in a
 // request body, so it doesn't reach server logs.

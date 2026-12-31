@@ -372,6 +372,9 @@ Settings for self-hosters, under `vars` in `wrangler.jsonc`:
   [Alerting](#alerting-server-down-app-errors)).
 - `ALLOW_WORKSPACE_CREATION`: `"false"` stops members creating their own workspaces on your
   server. You can still invite people to the existing ones.
+- `APP_NAME`: this server's name on the sign-in page, in authenticator apps and under the icon of
+  the installed web app, so you can tell several servers apart. To change the icon too, replace
+  `icon-192.png`, `icon-512.png` and `apple-touch-icon.png` in `worker/public/`.
 
 - To use your own domain, add a [custom domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) to the Worker.
 - **Updating:** pull the latest code (with the button: sync your copy from this repository) and run `npm run deploy`, which applies new migrations first.

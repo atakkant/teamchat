@@ -358,6 +358,23 @@ async function sessionResponse(env: Env, req: Request, user: { id: string; name:
   return json({ token, user });
 }
 
+/** This server's name, so several TeamChat servers can be told apart. */
+function appName(env: Env): string {
+  return (env.APP_NAME ?? "").trim().slice(0, 40) || "TeamChat";
+}
+
+/** The web app manifest with this server's name: phones show it under the icon. */
+async function manifest(req: Request, env: Env): Promise<Response> {
+  const res = await env.ASSETS.fetch(req);
+  if (!res.ok || req.method !== "GET") return res;
+  const headers = new Headers(res.headers);
+  headers.delete("ETag"); // it's the ETag of the file, not of what's sent
+  headers.delete("Content-Length");
+  headers.set("Cache-Control", "no-cache");
+  const name = appName(env);
+  return new Response(JSON.stringify({ ...((await res.json()) as object), name, short_name: name }), { headers });
+}
+
 async function route(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url);
   const path = url.pathname;
@@ -1603,6 +1620,7 @@ export default {
         return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "Internal error" } }, { status: 500 });
       }
     }
+    if (url.pathname === "/manifest.webmanifest") return manifest(req, env);
     if (!url.pathname.startsWith("/api/")) return env.ASSETS.fetch(req);
     if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
 
