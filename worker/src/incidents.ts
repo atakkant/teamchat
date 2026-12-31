@@ -1,4 +1,5 @@
 import { MAX_REMINDERS, alertTiming } from "./alert-timing";
+import { channelStub } from "./channel-storage";
 import { cut, redact, redactPayload, redactValue } from "./redact";
 import type { AlertInfo, ChatMessage, Env, Severity } from "./types";
 
@@ -125,7 +126,7 @@ export async function postToChannel(
   alert: AlertInfo | null = null,
   opts: { id?: string; remind?: boolean } = {},
 ): Promise<ChatMessage> {
-  const stub = env.CHANNEL.get(env.CHANNEL.idFromName(ch.id));
+  const stub = await channelStub(env, ch.id);
   const res = await stub.fetch("https://channel/post", {
     method: "POST",
     headers: {
@@ -515,7 +516,7 @@ export async function incidentDetail(env: Env, r: IncidentRow) {
 async function notifyIncident(env: Env, channelId: string, incidentId: string): Promise<void> {
   const r = await getIncident(env, incidentId);
   if (!r) return;
-  await env.CHANNEL.get(env.CHANNEL.idFromName(channelId))
+  await (await channelStub(env, channelId))
     .fetch("https://channel/incident", { method: "POST", body: JSON.stringify(summarize(r)) })
     .catch(() => {});
 }
@@ -537,7 +538,7 @@ async function closeReminders(env: Env, r: IncidentRow, by: string): Promise<voi
   await env.DB.prepare(`UPDATE pending_alerts SET acked_by = ?, acked_at = ? WHERE incident_id = ? AND acked_at IS NULL`)
     .bind(by, Date.now(), r.id)
     .run();
-  await env.CHANNEL.get(env.CHANNEL.idFromName(r.channel_id))
+  await (await channelStub(env, r.channel_id))
     .fetch("https://channel/close-acks", { method: "POST", body: JSON.stringify({ messageIds: await incidentMessages(env, r), by }) })
     .catch(() => {});
 }

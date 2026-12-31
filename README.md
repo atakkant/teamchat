@@ -387,9 +387,26 @@ Settings for self-hosters, under `vars` in `wrangler.jsonc`:
 - `APP_NAME`: this server's name on the sign-in page, in authenticator apps and under the icon of
   the installed web app, so you can tell several servers apart. To change the icon too, replace
   `icon-192.png`, `icon-512.png` and `apple-touch-icon.png` in `worker/public/`.
+- `DATA_JURISDICTION`: see [Keep the data in the EU](#keep-the-data-in-the-eu).
 
 - To use your own domain, add a [custom domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) to the Worker.
 - **Updating:** pull the latest code (with the button: sync your copy from this repository) and run `npm run deploy`, which applies new migrations first.
+
+### Keep the data in the EU
+
+Only for a **new** server: Cloudflare fixes where a database, a bucket and a channel are stored when each is created. Before the first deploy:
+
+1. Create the database and the bucket in the EU:
+   ```bash
+   npx wrangler d1 create teamchat --jurisdiction eu
+   npx wrangler r2 bucket create teamchat-files --jurisdiction eu
+   ```
+2. In `wrangler.jsonc`, add `"jurisdiction": "eu"` to the entries in `d1_databases` and `r2_buckets`, and set `DATA_JURISDICTION` to `"eu"`. The setting is for the channels, where messages are stored.
+3. Deploy, create the owner account, open a channel, then check that `https://your-server/api/health` says `"channelStorage":"eu"`.
+
+The first use of a channel fixes the choice. On a server that already has accounts, the setting is ignored: its channels would otherwise look empty.
+
+This covers what TeamChat stores: accounts, messages, files, alerts and incidents. It doesn't cover the Worker itself (it runs close to whoever calls it), its logs or the notification queue, and notifications leave through the push service, ntfy or Telegram you choose. `wrangler dev` can't store channels in a jurisdiction, so leave the setting empty for local development.
 
 ## Mobile app
 

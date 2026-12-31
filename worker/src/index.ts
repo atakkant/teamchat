@@ -1,5 +1,6 @@
 import { bearerToken, hashPassword, signValue, verifyPassword, verifyValue } from "./auth";
 import { InvalidAlertJson, checkUrl, monitorUrlProblem, newToken, parseAlertPayload, postAlert, runMonitors, sha256Hex } from "./alerts";
+import { channelStub } from "./channel-storage";
 import { checkHeartbeats, recordPing } from "./heartbeats";
 import { cleanupLimits, hit, isLimited } from "./limits";
 import { handleNotifyBatch, runReminders } from "./notify";
@@ -185,8 +186,8 @@ async function kickFromChannels(
   if (opts.session) headers["X-Kick-Session"] = opts.session;
   if (opts.keepSession) headers["X-Keep-Session"] = opts.keepSession;
   await Promise.all(
-    channelIds.map((id) =>
-      env.CHANNEL.get(env.CHANNEL.idFromName(id))
+    channelIds.map(async (id) =>
+      (await channelStub(env, id))
         .fetch("https://channel/kick", { method: "POST", headers })
         .catch(() => {}),
     ),
@@ -275,8 +276,8 @@ async function readCapped(req: Request, max: number): Promise<string> {
 }
 
 /** Forwards a request to the channel's Durable Object with the verified identity attached. */
-function toChannel(env: Env, channel: ChannelRow, user: SessionUser, path: string, init: RequestInit = {}) {
-  const stub = env.CHANNEL.get(env.CHANNEL.idFromName(channel.id));
+async function toChannel(env: Env, channel: ChannelRow, user: SessionUser, path: string, init: RequestInit = {}) {
+  const stub = await channelStub(env, channel.id);
   const headers = new Headers(init.headers);
   headers.delete("Authorization");
   headers.set("X-User-Id", user.sub);
