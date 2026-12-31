@@ -32,13 +32,14 @@
   <!-- Sign in / sign up -->
   <main id="auth" class="auth hidden">
     <form id="auth-form" class="card">
-      <div class="brand-mark"><span class="logo"><svg class="i"><use href="#i-logo"/></svg></span><h1>TeamChat</h1></div>
+      <div class="brand-mark"><span class="logo"><svg class="i"><use href="#i-logo"/></svg></span><h1 id="app-name">TeamChat</h1></div>
       <p class="muted" id="auth-subtitle">Sign in to your team</p>
       <p class="invite-banner hidden" id="invite-banner"></p>
       <label class="signup-only hidden">Name<input name="name" autocomplete="name" /></label>
       <label class="signup-only invite-field hidden">Invite code<input name="invite" id="invite-input" autocomplete="off" placeholder="From your invite link" /></label>
       <label>Email<input name="email" type="email" autocomplete="email" required /></label>
       <label>Password<input name="password" type="password" autocomplete="current-password" minlength="8" required /></label>
+      <label class="hidden" id="code-field">Code from your authenticator app<input name="code" inputmode="text" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" maxlength="24" placeholder="6 digits, or a recovery code" /></label>
       <p class="error" id="auth-error"></p>
       <button type="submit" id="auth-submit">Sign in</button>
       <button type="button" class="link" id="auth-toggle">New here? Create an account</button>
@@ -81,6 +82,8 @@
           <button id="open-tokens" class="hidden"><svg class="i"><use href="#i-key"/></svg>AI and agents</button>
           <button id="open-sessions"><svg class="i"><use href="#i-devices"/></svg>Signed-in devices</button>
           <button id="change-password"><svg class="i"><use href="#i-key"/></svg>Change password</button>
+          <button id="open-two-step"><svg class="i"><use href="#i-key"/></svg>Two-step sign-in</button>
+          <button id="install-app" class="hidden"><svg class="i"><use href="#i-plus"/></svg>Install app</button>
           <hr />
           <button id="sign-out"><svg class="i"><use href="#i-logout"/></svg>Sign out</button>
         </div>
@@ -369,6 +372,40 @@
       <p class="muted small">You stay signed in on a device until you sign out, or after 14 days without using it. Sign out a lost phone or a shared computer here.</p>
       <ul class="item-list" id="session-list"></ul>
       <div><button type="button" class="btn secondary" id="revoke-others">Sign out everywhere else</button> <span class="small" id="sessions-status"></span></div>
+    </div>
+  </dialog>
+
+  <dialog id="two-step-dialog">
+    <div class="card settings">
+      <div class="settings-head">
+        <h3>Two-step sign-in</h3>
+        <button class="icon" id="two-step-close" title="Close"><svg class="i"><use href="#i-x"/></svg></button>
+      </div>
+      <div id="two-step-off" class="hidden">
+        <p class="muted small">After your password, sign-in also asks for a code from an authenticator app on your phone, so a stolen password isn't enough.</p>
+        <p class="muted small">The Android app can't ask for the code yet. A phone that's already signed in stays signed in; to sign in on a new one, use the web app and install it from this menu.</p>
+        <div><button type="button" class="btn" id="two-step-start">Turn on</button></div>
+      </div>
+      <form id="two-step-setup" class="hidden">
+        <p>1. Scan this with an authenticator app, such as Google Authenticator, Microsoft Authenticator or 1Password.</p>
+        <div class="qr" id="two-step-qr"></div>
+        <p class="muted small">Can't scan it? Type this key into the app: <code id="two-step-key"></code></p>
+        <label>2. Enter the code the app shows<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="8" required /></label>
+        <p class="error" id="two-step-error"></p>
+        <button type="submit">Turn on</button>
+      </form>
+      <div id="two-step-codes" class="hidden">
+        <p><strong>Two-step sign-in is on. Save these recovery codes now.</strong></p>
+        <p class="muted small">Each one signs you in once if you lose your phone. They're shown only this time, so keep them somewhere other than your phone.</p>
+        <pre class="codes" id="two-step-code-list"></pre>
+        <div class="hook-actions"><button type="button" id="two-step-copy">Copy codes</button> <span class="small" id="two-step-copy-status"></span></div>
+        <p class="muted small">Devices that were already signed in stay signed in. If you don't recognise one, sign it out under Signed-in devices.</p>
+      </div>
+      <div id="two-step-on" class="hidden">
+        <p>Two-step sign-in is <strong>on</strong>. <span id="two-step-left"></span></p>
+        <p class="muted small">New phone, or running out of recovery codes? Turn it off and on again.</p>
+        <div><button type="button" class="btn secondary" id="two-step-stop">Turn off</button></div>
+      </div>
     </div>
   </dialog>
 

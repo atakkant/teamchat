@@ -1,0 +1,26 @@
+# Checks from outside Cloudflare that TeamChat itself is working. Copy this file to
+# .github/workflows/ in any repository of yours, and add a repository variable TEAMCHAT_HEALTH_URL
+# (Settings > Secrets and variables > Actions > Variables), e.g. https://chat.example.com/api/health
+#
+# When a check fails, GitHub emails the person who last changed the schedule below, if their
+# notification settings allow emails for failed workflows.
+name: TeamChat health
+
+on:
+  schedule:
+    - cron: "17,47 * * * *" # twice an hour, away from the busy full hour
+  workflow_dispatch: # a button to try it
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ask TeamChat whether its every-minute job is running
+        env:
+          HEALTH_URL: ${{ vars.TEAMCHAT_HEALTH_URL }}
+        run: |
+          : "${HEALTH_URL:?Add the repository variable TEAMCHAT_HEALTH_URL}"
+          curl -sS --fail-with-body --max-time 15 --retry 4 --retry-delay 30 --retry-all-errors "$HEALTH_URL"

@@ -9,7 +9,7 @@
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",
-    "run_worker_first": ["/api/*", "/mcp"]
+    "run_worker_first": ["/api/*", "/mcp", "/manifest.webmanifest"]
   },
 
   // Users, workspaces, channels, sessions, integrations. No database_id is needed: on the first
@@ -71,7 +71,12 @@
     // Webhook incidents with no alert for this many hours are resolved automatically. "0" = never.
     "INCIDENT_AUTO_RESOLVE_HOURS": "24",
     // "false" stops members creating their own workspaces on this server.
-    "ALLOW_WORKSPACE_CREATION": "true"
+    "ALLOW_WORKSPACE_CREATION": "true",
+    // The name on the sign-in page and under the icon of the installed web app. "" = TeamChat.
+    "APP_NAME": "",
+    // "eu" keeps channels (messages and live connections) in the EU. Only for a new server, before
+    // its first account: see "Keep the data in the EU" in the README. Ignored on an existing server.
+    "DATA_JURISDICTION": ""
   },
   "ai": { "binding": "AI" }
   // Secrets (set with `wrangler secret put`, or in .dev.vars locally):

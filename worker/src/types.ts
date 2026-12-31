@@ -7,6 +7,8 @@ export interface Env {
   JWT_SECRET: string;
   SETUP_TOKEN?: string; // optional: the code the first account must sign up with
   ALLOW_WORKSPACE_CREATION?: string; // "false" stops members creating workspaces
+  APP_NAME?: string; // the name on the sign-in page and the installed web app (default TeamChat)
+  DATA_JURISDICTION?: string; // "eu" keeps a new server's channels in the EU (see channel-storage.ts)
   ANTHROPIC_API_KEY?: string;
   GEMINI_API_KEY?: string;
   GEMINI_MODEL: string;

@@ -275,6 +275,17 @@ Then ask the agent something like *"Check TeamChat for open incidents and invest
 - In a channel, a person can send up to 20 messages in 10 seconds and use `@channel`/`@here`/`@everyone` 3 times in 10 minutes. AI replies have a server-wide daily ceiling (`AI_LIMIT_SERVER_PER_DAY`) on top of the per-person and per-workspace quotas.
 - Opening someone's invite link while signed in asks before joining their workspace.
 
+### Two-step sign-in
+
+Each person can turn on **Two-step sign-in** for their own account (web sidebar, account menu). After the password, signing in then also needs a 6-digit code from an authenticator app.
+
+- Turning it on needs your password and a first code from the app. You then get **ten recovery codes**, each good for one sign-in if you lose your phone. They're shown once.
+- A code works once, and 20 tries an hour are allowed per account.
+- The secret is sealed with a key derived from `JWT_SECRET`, and only hashes of the recovery codes are stored. If you change `JWT_SECRET`, the app's codes stop working: sign in with a recovery code, then turn two-step sign-in off and on again.
+- The QR code is drawn in your browser. Nothing is sent to a QR code service.
+- Devices that are already signed in stay signed in.
+- **The Android app can't ask for the code yet.** It keeps working where it's already signed in. For a new phone, use the [web app](#phone-alerts-without-the-app-web-push-ntfy-telegram), which can be installed and has push notifications.
+
 ### Locked out? Reset the owner password
 
 There's no email, so "forgot password" works through your Cloudflare account instead. From `worker/`, signed in to Wrangler:
@@ -283,12 +294,13 @@ There's no email, so "forgot password" works through your Cloudflare account ins
 npm run reset-owner-password
 ```
 
-It prints a one-time link (`https://your-server/#reset=…`). Open it, choose a new password, and you're signed in. If there are several owners, add `-- --email you@example.com`; if it can't tell your server's address, add `-- --url https://your-server`. For a local dev server, add `-- --local`.
+It prints a one-time link (`https://your-server/#reset=…`). Open it, choose a new password, and you're signed in (with two-step sign-in on, you still need a code). If there are several owners, add `-- --email you@example.com`; if it can't tell your server's address, add `-- --url https://your-server`. For a local dev server, add `-- --local`.
 
 - Only someone who can run Wrangler against your Cloudflare account can make a link. The database stores only a SHA-256 hash of it.
 - A link works **once** and for **one hour**. Using it signs that account out everywhere and clears its other links.
 - Owners and admins can still help other people: remove and re-invite them, or (for owners) run the script with their email if they're an owner too.
 - Reset attempts are rate-limited (20 per 15 minutes per IP).
+- **Lost the phone and the recovery codes?** Add `-- --turn-off-two-step --email you@example.com`. It works for anyone's account, not only owners. Two-step sign-in is turned off when the link is used.
 
 ## Tests
 
@@ -372,9 +384,35 @@ Settings for self-hosters, under `vars` in `wrangler.jsonc`:
   [Alerting](#alerting-server-down-app-errors)).
 - `ALLOW_WORKSPACE_CREATION`: `"false"` stops members creating their own workspaces on your
   server. You can still invite people to the existing ones.
+- `APP_NAME`: this server's name on the sign-in page, in authenticator apps and under the icon of
+  the installed web app, so you can tell several servers apart. To change the icon too, replace
+  `icon-192.png`, `icon-512.png` and `apple-touch-icon.png` in `worker/public/`.
+- `DATA_JURISDICTION`: see [Keep the data in the EU](#keep-the-data-in-the-eu).
 
 - To use your own domain, add a [custom domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/) to the Worker.
 - **Updating:** pull the latest code (with the button: sync your copy from this repository) and run `npm run deploy`, which applies new migrations first.
+
+### Keep the data in the EU
+
+Only for a **new** server: Cloudflare fixes where a database, a bucket and a channel are stored when each is created. Before the first deploy:
+
+1. Create the database and the bucket in the EU:
+   ```bash
+   npx wrangler d1 create teamchat --jurisdiction eu
+   npx wrangler r2 bucket create teamchat-files --jurisdiction eu
+   ```
+2. In `wrangler.jsonc`, add `"jurisdiction": "eu"` to the entries in `d1_databases` and `r2_buckets`, and set `DATA_JURISDICTION` to `"eu"`. The setting is for the channels, where messages are stored.
+3. Deploy, create the owner account, open a channel, then check that `https://your-server/api/health` says `"channelStorage":"eu"`.
+
+The first use of a channel fixes the choice. On a server that already has accounts, the setting is ignored: its channels would otherwise look empty.
+
+This covers what TeamChat stores: accounts, messages, files, alerts and incidents. It doesn't cover the Worker itself (it runs close to whoever calls it), its logs or the notification queue, and notifications leave through the push service, ntfy or Telegram you choose. `wrangler dev` can't store channels in a jurisdiction, so leave the setting empty for local development.
+
+### Watch TeamChat itself
+
+`GET /api/health` answers `200` while the job that runs every minute (monitors, heartbeats, reminders) is working, and `503` if it hasn't finished without errors for five minutes. It needs no sign-in and contains no private data.
+
+Check it from somewhere that doesn't depend on Cloudflare. [`examples/health-check/teamchat-health.yml`](examples/health-check/teamchat-health.yml) is a GitHub workflow that does it twice an hour and emails you when it fails. GitHub may start scheduled workflows late, and it stops them in public repositories without activity for 60 days, so treat it as a safety net, not as a second alarm. The check doesn't notice a push service that is down: send yourself a test alert now and then.
 
 ## Mobile app
 
@@ -427,6 +465,8 @@ curl -fsSL https://YOUR-WORKER/agent/install.sh | sudo SERVICES='nginx postgresq
 ```
 
 It asks for the heartbeat and webhook URLs, so they stay out of your shell history and the process list. (For unattended installs, pass `HEARTBEAT_URL='…' WEBHOOK_URL='…'` the same way as `SERVICES`.) It only downloads the agent over HTTPS.
+
+**Logs can contain personal data.** With `SEND_LOGS=no` (passed like `SERVICES`), alerts name the problem and the command that shows its logs, but no log line leaves the server.
 
 Settings live in `/etc/teamchat-agent.conf`. Run `teamchat-agent --test` to send a test alert.
 

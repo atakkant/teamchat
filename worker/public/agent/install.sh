@@ -34,7 +34,7 @@ chmod 755 /usr/local/bin/teamchat-agent.new
 mv /usr/local/bin/teamchat-agent.new /usr/local/bin/teamchat-agent
 
 # Keep earlier settings, but anything passed in now (even an empty value) wins.
-VARS="HEARTBEAT_URL WEBHOOK_URL SERVICES CONTAINERS DISK_WARN DISK_CRIT MEM_WARN SERVER_NAME"
+VARS="HEARTBEAT_URL WEBHOOK_URL SERVICES CONTAINERS DISK_WARN DISK_CRIT MEM_WARN SERVER_NAME SEND_LOGS"
 for v in $VARS; do if [ -n "${!v+x}" ]; then printf -v "PASSED_$v" '%s' "${!v}"; fi; done
 if [ -r "$CONF" ]; then . "$CONF"; fi
 for v in $VARS; do p="PASSED_$v"; if [ -n "${!p+x}" ]; then printf -v "$v" '%s' "${!p}"; fi; done
@@ -46,6 +46,7 @@ fi
 for v in DISK_WARN DISK_CRIT MEM_WARN; do
   case "${!v:-0}" in *[!0-9]*) echo "$v must be a number." >&2; exit 1 ;; esac
 done
+case "${SEND_LOGS:-yes}" in yes|no) ;; *) echo "SEND_LOGS must be yes or no." >&2; exit 1 ;; esac
 umask 077
 # The agent sources this file as root, so every value is shell-quoted (%q): a quote or $(...) in a
 # setting stays text instead of running.
@@ -58,6 +59,8 @@ umask 077
   printf 'CONTAINERS=%q\n' "${CONTAINERS:-}"
   printf 'DISK_WARN=%q\nDISK_CRIT=%q\nMEM_WARN=%q\n' "${DISK_WARN:-90}" "${DISK_CRIT:-97}" "${MEM_WARN:-10}"
   printf 'SERVER_NAME=%q\n' "${SERVER_NAME:-$(hostname)}"
+  echo "# yes: alerts include the last 8 log lines. no: log lines never leave this server"
+  printf 'SEND_LOGS=%q\n' "${SEND_LOGS:-yes}"
 } > "$CONF"
 chmod 600 "$CONF"
 

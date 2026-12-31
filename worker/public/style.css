@@ -358,6 +358,11 @@ dialog .card.settings { width: min(680px, calc(100vw - 32px)); }
   .composer-hint { display: none; }
 }
 
+/* Two-step sign-in dialog */
+.qr svg { display: block; width: 220px; max-width: 100%; height: auto; border-radius: 10px; margin: 8px 0; }
+#two-step-key { overflow-wrap: anywhere; user-select: all; }
+.codes { margin: 8px 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; font-size: 14px; line-height: 1.8; overflow-x: auto; user-select: all; }
+
 /* API tokens dialog */
 #token-form { display: flex; flex-direction: column; gap: 10px; }
 #token-form fieldset { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px 10px; margin: 0; display: flex; flex-direction: column; gap: 6px; }
