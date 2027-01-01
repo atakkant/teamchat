@@ -3,6 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  KeyboardAvoidingView,
   Modal,
   Pressable,
   RefreshControl,
@@ -267,22 +268,24 @@ function ChangePassword({ visible, token, onClose }: { visible: boolean; token: 
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={close}>
-      <Pressable style={styles.backdrop} onPress={close}>
-        <Pressable style={[styles.sheet, { backgroundColor: t.bg }]} onPress={() => {}}>
-          <Text style={[styles.sheetTitle, { color: t.text }]}>Change password</Text>
-          <Text style={{ color: t.muted }}>Your other devices will be signed out.</Text>
-          {field("Current password", current, setCurrent, "current-password")}
-          {field("New password (at least 8 characters)", password, setPassword, "new-password")}
-          {field("New password again", confirm, setConfirm, "new-password")}
-          {!!error && <Text style={{ color: t.error, marginTop: 8 }}>{error}</Text>}
-          <Pressable style={[styles.button, { backgroundColor: t.accent, opacity: busy ? 0.6 : 1, marginTop: 16 }]} onPress={submit} disabled={busy}>
-            {busy ? <ActivityIndicator color="#fff" /> : <Text style={{ color: "#fff", fontWeight: "700" }}>Change password</Text>}
-          </Pressable>
-          <Pressable style={{ alignItems: "center", padding: 12 }} onPress={close}>
-            <Text style={{ color: t.muted, fontWeight: "600" }}>Cancel</Text>
+      <KeyboardAvoidingView style={{ flex: 1 }} behavior="padding">
+        <Pressable style={styles.backdrop} onPress={close}>
+          <Pressable style={[styles.sheet, { backgroundColor: t.bg }]} onPress={() => {}}>
+            <Text style={[styles.sheetTitle, { color: t.text }]}>Change password</Text>
+            <Text style={{ color: t.muted }}>Your other devices will be signed out.</Text>
+            {field("Current password", current, setCurrent, "current-password")}
+            {field("New password (at least 8 characters)", password, setPassword, "new-password")}
+            {field("New password again", confirm, setConfirm, "new-password")}
+            {!!error && <Text style={{ color: t.error, marginTop: 8 }}>{error}</Text>}
+            <Pressable style={[styles.button, { backgroundColor: t.accent, opacity: busy ? 0.6 : 1, marginTop: 16 }]} onPress={submit} disabled={busy}>
+              {busy ? <ActivityIndicator color="#fff" /> : <Text style={{ color: "#fff", fontWeight: "700" }}>Change password</Text>}
+            </Pressable>
+            <Pressable style={{ alignItems: "center", padding: 12 }} onPress={close}>
+              <Text style={{ color: t.muted, fontWeight: "600" }}>Cancel</Text>
+            </Pressable>
           </Pressable>
         </Pressable>
-      </Pressable>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }
@@ -316,44 +319,46 @@ function WorkspacePicker(props: {
 
   return (
     <Modal visible={props.visible} transparent animationType="fade" onRequestClose={props.onClose}>
-      <Pressable style={styles.backdrop} onPress={props.onClose}>
-        <Pressable style={[styles.sheet, { backgroundColor: t.bg }]} onPress={() => {}}>
-          <Text style={[styles.sheetTitle, { color: t.text }]}>Workspaces</Text>
-          <ScrollView style={{ maxHeight: 300 }}>
-            {props.workspaces.map((w) => (
-              <Pressable
-                key={w.id}
-                onPress={() => props.onPick(w.id)}
-                style={[styles.wsRow, { backgroundColor: w.id === props.currentId ? t.accentSoft : t.bg }]}
-              >
-                <View style={[styles.tile, { backgroundColor: t.accent }]}>
-                  <Text style={{ color: "#fff", fontWeight: "800", fontSize: 13 }}>{initials(w.name)}</Text>
-                </View>
-                <View style={{ flex: 1 }}>
-                  <Text style={{ color: t.text, fontSize: 16, fontWeight: "600" }}>{w.name}</Text>
-                  <Text style={{ color: t.muted, fontSize: 12 }}>{roleLabel(w.role)}</Text>
-                </View>
-                {w.id === props.currentId && <Text style={{ color: t.accent, fontWeight: "800" }}>✓</Text>}
-              </Pressable>
-            ))}
-          </ScrollView>
-          <Text style={{ color: t.muted, marginTop: 16, marginBottom: 6 }}>Join another workspace</Text>
-          <TextInput
-            style={[styles.input, { borderColor: t.border, color: t.text, backgroundColor: t.bgSoft }]}
-            placeholder="Paste an invite link or code"
-            placeholderTextColor={t.muted}
-            autoCapitalize="none"
-            autoCorrect={false}
-            value={link}
-            onChangeText={setLink}
-            onSubmitEditing={join}
-          />
-          {!!error && <Text style={{ color: t.error, marginTop: 6 }}>{error}</Text>}
-          <Pressable style={[styles.button, { backgroundColor: t.accent, opacity: busy ? 0.6 : 1 }]} onPress={join} disabled={busy}>
-            {busy ? <ActivityIndicator color="#fff" /> : <Text style={{ color: "#fff", fontWeight: "700" }}>Join</Text>}
+      <KeyboardAvoidingView style={{ flex: 1 }} behavior="padding">
+        <Pressable style={styles.backdrop} onPress={props.onClose}>
+          <Pressable style={[styles.sheet, { backgroundColor: t.bg }]} onPress={() => {}}>
+            <Text style={[styles.sheetTitle, { color: t.text }]}>Workspaces</Text>
+            <ScrollView style={{ maxHeight: 300 }}>
+              {props.workspaces.map((w) => (
+                <Pressable
+                  key={w.id}
+                  onPress={() => props.onPick(w.id)}
+                  style={[styles.wsRow, { backgroundColor: w.id === props.currentId ? t.accentSoft : t.bg }]}
+                >
+                  <View style={[styles.tile, { backgroundColor: t.accent }]}>
+                    <Text style={{ color: "#fff", fontWeight: "800", fontSize: 13 }}>{initials(w.name)}</Text>
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ color: t.text, fontSize: 16, fontWeight: "600" }}>{w.name}</Text>
+                    <Text style={{ color: t.muted, fontSize: 12 }}>{roleLabel(w.role)}</Text>
+                  </View>
+                  {w.id === props.currentId && <Text style={{ color: t.accent, fontWeight: "800" }}>✓</Text>}
+                </Pressable>
+              ))}
+            </ScrollView>
+            <Text style={{ color: t.muted, marginTop: 16, marginBottom: 6 }}>Join another workspace</Text>
+            <TextInput
+              style={[styles.input, { borderColor: t.border, color: t.text, backgroundColor: t.bgSoft }]}
+              placeholder="Paste an invite link or code"
+              placeholderTextColor={t.muted}
+              autoCapitalize="none"
+              autoCorrect={false}
+              value={link}
+              onChangeText={setLink}
+              onSubmitEditing={join}
+            />
+            {!!error && <Text style={{ color: t.error, marginTop: 6 }}>{error}</Text>}
+            <Pressable style={[styles.button, { backgroundColor: t.accent, opacity: busy ? 0.6 : 1 }]} onPress={join} disabled={busy}>
+              {busy ? <ActivityIndicator color="#fff" /> : <Text style={{ color: "#fff", fontWeight: "700" }}>Join</Text>}
+            </Pressable>
           </Pressable>
         </Pressable>
-      </Pressable>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }
