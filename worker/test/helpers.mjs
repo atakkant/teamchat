@@ -11,6 +11,15 @@ import { fileURLToPath } from "node:url";
 const WORKER_DIR = fileURLToPath(new URL("..", import.meta.url));
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * Rate limits count per clock window (this minute, this hour), so a test that fills one up fails if the
+ * window ends halfway. Waits for the next window when less than `needMs` of this one is left.
+ */
+export async function roomInWindow(windowMs, needMs = 15_000) {
+  const left = windowMs - (Date.now() % windowMs);
+  if (left < needMs) await sleep(left + 50);
+}
+
 function freePort() {
   return new Promise((resolve, reject) => {
     const srv = createServer();
