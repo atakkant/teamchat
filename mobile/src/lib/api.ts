@@ -105,7 +105,12 @@ export type ServerFrame =
   | { type: "error"; error: string };
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(
+    public status: number,
+    message: string,
+    /** The password was right, but this account also needs a two-step sign-in code. */
+    public twoStep = false,
+  ) {
     super(message);
   }
 }
@@ -130,9 +135,9 @@ export async function api<T>(
     headers,
     body: opts.json !== undefined ? JSON.stringify(opts.json) : opts.body,
   });
-  const data = (await res.json().catch(() => ({}))) as { error?: string };
+  const data = (await res.json().catch(() => ({}))) as { error?: string; twoStep?: boolean };
   if (res.status === 401 && token) onUnauthorized?.();
-  if (!res.ok) throw new ApiError(res.status, data.error ?? `Request failed (${res.status})`);
+  if (!res.ok) throw new ApiError(res.status, data.error ?? `Request failed (${res.status})`, data.twoStep === true);
   return data as T;
 }
 

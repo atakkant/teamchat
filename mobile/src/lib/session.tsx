@@ -12,11 +12,12 @@ interface Session {
   setWorkspaceId: (id: string) => void;
   /** The server signed in to (or last used), e.g. https://chat.example.com */
   server: string;
+  /** Resolves to how many recovery codes are left if one was just used, otherwise undefined. */
   signIn: (
     mode: "login" | "signup",
     server: string,
-    fields: { email: string; password: string; name?: string; invite?: string },
-  ) => Promise<void>;
+    fields: { email: string; password: string; name?: string; invite?: string; code?: string },
+  ) => Promise<number | undefined>;
   signOut: () => Promise<void>;
   /** Joins another workspace with an invite code (for people who already have an account). */
   acceptInvite: (code: string) => Promise<Workspace>;
@@ -76,11 +77,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     setServer(url);
     setServerState(getServer());
     await SecureStore.setItemAsync(SERVER_KEY, getServer());
-    const data = await api<{ token: string; user: User }>(`/api/auth/${mode}`, null, { json: fields });
+    const data = await api<{ token: string; user: User; recoveryCodesLeft?: number }>(`/api/auth/${mode}`, null, { json: fields });
     await SecureStore.setItemAsync(TOKEN_KEY, data.token);
     await SecureStore.setItemAsync(USER_KEY, JSON.stringify(data.user));
     setUser(data.user);
     setToken(data.token);
+    return data.recoveryCodesLeft;
   }, []);
 
   const clearLocal = useCallback(async () => {

@@ -284,7 +284,7 @@ Each person can turn on **Two-step sign-in** for their own account (web sidebar,
 - The secret is sealed with a key derived from `JWT_SECRET`, and only hashes of the recovery codes are stored. If you change `JWT_SECRET`, the app's codes stop working: sign in with a recovery code, then turn two-step sign-in off and on again.
 - The QR code is drawn in your browser. Nothing is sent to a QR code service.
 - Devices that are already signed in stay signed in.
-- **The Android app can't ask for the code yet.** It keeps working where it's already signed in. For a new phone, use the [web app](#phone-alerts-without-the-app-web-push-ntfy-telegram), which can be installed and has push notifications.
+- The Android app asks for the code too. Builds from before January 2027 can't: they keep working where they're already signed in, but need an update to sign in again. Turning two-step sign-in on or off is done in the web app.
 
 ### Locked out? Reset the owner password
 

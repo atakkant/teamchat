@@ -2,6 +2,7 @@ import { router } from "expo-router";
 import { useEffect, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -10,7 +11,7 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { DEFAULT_SERVER, inviteCode, normalizeServer, serverFromInvite } from "../lib/api";
+import { ApiError, DEFAULT_SERVER, inviteCode, normalizeServer, serverFromInvite } from "../lib/api";
 import { useSession } from "../lib/session";
 import { useTheme } from "../lib/theme";
 
@@ -24,6 +25,9 @@ export default function Login() {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  // Two-step sign-in: the server asks for a code once the password is right.
+  const [needCode, setNeedCode] = useState(false);
+  const [code, setCode] = useState("");
   const [invite, setInvite] = useState("");
   // Nobody has an account yet: the first one becomes the owner and needs no invite.
   const [firstUser, setFirstUser] = useState(false);
@@ -50,19 +54,37 @@ export default function Login() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
+  // A code belongs to one account on one server.
+  useEffect(() => {
+    setNeedCode(false);
+    setCode("");
+  }, [base, mode, email]);
+
   const submit = async () => {
     setBusy(true);
     setError("");
     try {
       if (!base) throw new Error("Enter your TeamChat server address");
-      await signIn(
+      const recoveryCodesLeft = await signIn(
         mode,
         base,
-        mode === "signup" ? { name, email, password, ...(firstUser ? {} : { invite: inviteCode(invite) }) } : { email, password },
+        mode === "signup" ? { name, email, password, ...(firstUser ? {} : { invite: inviteCode(invite) }) } : { email, password, ...(needCode ? { code } : {}) },
       );
       router.replace("/");
+      if (recoveryCodesLeft !== undefined) {
+        Alert.alert(
+          "Recovery code used",
+          `You have ${recoveryCodesLeft} left.${recoveryCodesLeft < 3 ? " Make new ones in the web app, under Two-step sign-in." : ""}`,
+        );
+      }
     } catch (e) {
-      setError((e as Error).message);
+      const asksForCode = e instanceof ApiError && e.twoStep;
+      if (asksForCode) {
+        setNeedCode(true);
+        setCode("");
+      }
+      // The first time, the field that appears says enough.
+      setError(asksForCode && !(needCode && code.trim()) ? "" : (e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -145,6 +167,25 @@ export default function Login() {
           onChangeText={setPassword}
           onSubmitEditing={submit}
         />
+        {needCode && (
+          <>
+            <Text style={{ color: t.text, fontSize: 14 }}>Code from your authenticator app</Text>
+            <TextInput
+              style={input}
+              placeholder="6 digits, or a recovery code"
+              placeholderTextColor={t.muted}
+              accessibilityLabel="Code from your authenticator app"
+              autoFocus
+              autoCapitalize="none"
+              autoCorrect={false}
+              autoComplete="one-time-code"
+              maxLength={24}
+              value={code}
+              onChangeText={setCode}
+              onSubmitEditing={submit}
+            />
+          </>
+        )}
         {!!error && <Text style={{ color: t.error }}>{error}</Text>}
         <Pressable style={({ pressed }) => [styles.button, { backgroundColor: t.accent, opacity: pressed || busy ? 0.75 : 1 }]} onPress={submit} disabled={busy}>
           {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.buttonText}>{mode === "login" ? "Sign in" : "Create account"}</Text>}
