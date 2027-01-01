@@ -5,7 +5,7 @@ import { createHmac } from "node:crypto";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { promisify } from "node:util";
-import { invitePerson, signupOwner, sleep, startWorker } from "./helpers.mjs";
+import { invitePerson, roomInWindow, signupOwner, sleep, startWorker } from "./helpers.mjs";
 
 const run = promisify(execFile);
 let w, owner, mia;
@@ -153,6 +153,7 @@ describe("turning it off and getting back in", () => {
   });
 
   test("guessing stops after 20 tries an hour, even for a right code", async () => {
+    await roomInWindow(3600_000);
     w.sql(`DELETE FROM rate_limits`);
     const tries = await Promise.all(Array.from({ length: 24 }, (_, i) => login(owner, { code: String(100000 + i) }, "password456")));
     assert.equal(tries.filter((r) => r.status === 401).length, 20);

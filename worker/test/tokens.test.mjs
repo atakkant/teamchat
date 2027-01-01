@@ -1,7 +1,7 @@
 // API tokens: what a token can and can't reach.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { invitePerson, signupOwner, startWorker } from "./helpers.mjs";
+import { invitePerson, roomInWindow, signupOwner, startWorker } from "./helpers.mjs";
 
 let w, owner, mia, alerts, quiet;
 before(async () => {
@@ -106,6 +106,7 @@ describe("using tokens", () => {
   });
 
   test("tokens are rate-limited and record when they were last used", async () => {
+    await roomInWindow(60_000);
     const { data } = await create({ name: "Busy", scopes: ["monitors:read"] });
     const statuses = [];
     for (let i = 0; i < 62; i++) statuses.push((await call("/api/v1/token", data.secret)).status);

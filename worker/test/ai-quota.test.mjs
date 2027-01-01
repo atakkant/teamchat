@@ -2,10 +2,11 @@
 // No AI keys are set here, so "replies" are the instant "isn't configured yet" message: no API is called.
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { invitePerson, signupOwner, sleep, startWorker } from "./helpers.mjs";
+import { invitePerson, roomInWindow, signupOwner, sleep, startWorker } from "./helpers.mjs";
 
 let w, a, b, sockA, sockB;
 before(async () => {
+  await roomInWindow(86400_000, 60_000); // the daily limits, for the whole file
   w = await startWorker({
     AI_LIMIT_PER_MINUTE: "2",
     AI_LIMIT_PER_DAY: "4",
@@ -40,6 +41,7 @@ async function ask(sock, text) {
 }
 
 test("a person can ask a limited number of times per minute", async () => {
+  await roomInWindow(60_000);
   await ask(sockA, "@claude one");
   await ask(sockA, "@claude two");
   assert.equal(aiStarts(sockA), 2);

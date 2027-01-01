@@ -1,7 +1,7 @@
 // Sign-up, invites, sessions and the WebSocket ticket.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { email, invitePerson, signupOwner, startWorker } from "./helpers.mjs";
+import { email, invitePerson, roomInWindow, signupOwner, startWorker } from "./helpers.mjs";
 
 let w;
 before(async () => (w = await startWorker()));
@@ -168,6 +168,7 @@ describe("sessions", () => {
   });
 
   test("repeated wrong passwords are rate-limited", async () => {
+    await roomInWindow(15 * 60_000);
     const mail = email("victim");
     const statuses = [];
     for (let i = 0; i < 11; i++) {

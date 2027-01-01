@@ -1,7 +1,7 @@
 // Fixes from the security audit: each test is the attack, and checks it no longer works.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { invitePerson, signupOwner, sleep, startWorker } from "./helpers.mjs";
+import { invitePerson, roomInWindow, signupOwner, sleep, startWorker } from "./helpers.mjs";
 
 let w, owner, mia;
 before(async () => {
@@ -182,6 +182,7 @@ describe("owners", () => {
 
 describe("sign-in", () => {
   test("wrong passwords from elsewhere don't lock the real person out", async () => {
+    await roomInWindow(15 * 60_000);
     const victim = await invitePerson(w, owner, "default", { name: "Vic" });
     const attempt = (password, ip) =>
       w.api("/api/auth/login", { json: { email: victim.user.email, password }, headers: { "CF-Connecting-IP": ip }, raw: true });

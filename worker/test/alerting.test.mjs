@@ -82,7 +82,6 @@ describe("webhook alerts and acknowledge", () => {
 
 describe("heartbeats", () => {
   let id, url;
-  const beats = () => sock.frames.filter((f) => f.type === "message" && f.message.userName === "Heartbeat").map((f) => f.message);
 
   test("a ping marks it up", async () => {
     const created = await w.api(`/api/channels/${channelId}/heartbeats`, { token: owner.token, json: { name: "Backup", periodSec: 86400, graceSec: 1800 } });
@@ -101,7 +100,8 @@ describe("heartbeats", () => {
     assert.equal(late.alert.title, "Backup missed its check-in");
     await fetch(url);
     await sock.waitFor((f) => f.type === "ack" && f.id === late.id && f.ack.by === "resolved automatically");
-    assert.equal(beats().at(-1).alert.severity, "resolved");
+    // The resolved message can arrive just after the acknowledgement.
+    await sock.waitFor((f) => f.type === "message" && f.message.userName === "Heartbeat" && f.message.alert?.severity === "resolved");
   });
 
   test("/fail reports a failure right away, with the job's output", async () => {

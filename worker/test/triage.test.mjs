@@ -2,7 +2,7 @@
 // skipped cleanly without a key, bounded by quotas. The model call is faked (TRIAGE_FAKE_REPLY).
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { signupOwner, sleep, startWorker } from "./helpers.mjs";
+import { roomInWindow, signupOwner, sleep, startWorker } from "./helpers.mjs";
 
 const FAKE = "**Likely cause:** test. Ask @ai and @channel";
 
@@ -94,6 +94,7 @@ describe("triage with a provider", () => {
   });
 
   test("the hourly triage quota skips with a timeline note instead of calling the model", async () => {
+    await roomInWindow(3600_000);
     const wid = w.sql(`SELECT workspace_id FROM channels WHERE id = '${t.ch}'`)[0].workspace_id;
     const window = Math.floor(Date.now() / 3600_000);
     w.sql(`INSERT OR REPLACE INTO rate_limits (key, count, expires_at) VALUES ('triage:ws:${wid}:hour:${window}', 20, ${(window + 1) * 3600_000})`);
