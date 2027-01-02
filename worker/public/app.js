@@ -1,5 +1,5 @@
 // TeamChat web client — plain JS, no build step.
-import { renderMarkdown, setMentionNames } from "./markdown.js";
+import { linkify, renderMarkdown, setMentionNames } from "./markdown.js";
 import { qrSvg } from "./qr.js";
 const $ = (id) => document.getElementById(id);
 const state = {
@@ -823,7 +823,9 @@ function renderMessage(m, cont = false) {
       el("span", "alert-title", m.alert.title),
       el("time", "", `${m.userName} · ${fmtWhen(m.createdAt)}`),
     );
-    body.append(meta, el("div", "text", m.text));
+    const text = el("div", "text");
+    text.innerHTML = linkify(m.text); // escapes everything first; see markdown.js
+    body.append(meta, text);
     if (m.alert.severity === "critical" || m.alert.severity === "warning") body.append(renderAck(m.id, m.ack));
     if (m.alert.incidentId && (m.alert.severity === "critical" || m.alert.severity === "warning")) {
       body.append(renderIncidentBar(m.alert.incidentId));
@@ -1771,7 +1773,7 @@ async function showIncident(incidentId) {
         if (e.type === "triage") {
           li.append(el("span", "tag", "AI"));
           t.innerHTML = renderMarkdown(e.text);
-        } else t.textContent = e.text;
+        } else t.innerHTML = linkify(e.text);
         li.append(t);
       }
       const ev = e.data?.evidence;

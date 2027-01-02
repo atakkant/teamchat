@@ -32,7 +32,7 @@ import {
   type Severity,
 } from "../../lib/api";
 import { useSession } from "../../lib/session";
-import { Markdown, MentionNames } from "../../lib/markdown";
+import { AlertText, Markdown, MentionNames } from "../../lib/markdown";
 import { colorFor, initials, useTheme, type Theme } from "../../lib/theme";
 import { useChannel, type UiMessage } from "../../lib/useChannel";
 
@@ -333,11 +333,7 @@ const AlertRow = memo(function AlertRow({
         <Text style={{ color: t.text, fontWeight: "700", fontSize: 16 }} selectable>
           {m.alert!.title}
         </Text>
-        {!!m.text && (
-          <Text style={{ color: t.muted, fontSize: 14, lineHeight: 20 }} selectable>
-            {m.text}
-          </Text>
-        )}
+        {!!m.text && <AlertText text={m.text} t={t} />}
         {ackable &&
           (m.ack ? (
             <Text style={{ color: t.ok, fontWeight: "600", fontSize: 13, marginTop: 4 }}>
