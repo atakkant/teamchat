@@ -132,7 +132,7 @@ curl -X POST 'https://YOUR-WORKER/api/hooks/<token>' \
 | Field | Notes |
 |---|---|
 | `title` | Shown as the notification title (also accepts `subject`, `summary`) |
-| `text` | Details (also `message`, `description`) |
+| `text` | Details (also `message`, `description`). Shown exactly as sent, with web addresses you can click, such as the link to a runbook |
 | `severity` | `critical` / `warning` / `info` / `resolved`. Common synonyms work too: `error`, `fatal`, `warn`, `ok` |
 | `key` | Optional, up to 200 characters. Names the problem (also `dedup_key`, `fingerprint`, `groupKey`): alerts with the same key are one incident, whatever their titles say, and `resolved` with that key closes only it. Without a key, critical and warning alerts are grouped by title, and `resolved` closes every open incident from the webhook |
 

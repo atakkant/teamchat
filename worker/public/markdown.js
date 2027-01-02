@@ -15,6 +15,25 @@ function safeUrl(url) {
   }
 }
 
+// A web address in plain text. It ends at a space, a quote, < or >, a backslash or an invisible
+// character, and punctuation at its end belongs to the sentence.
+const ADDRESS = /(https?:\/\/(?:(?!\]\()[^\s<>"'`\\\u0000-\u001f\u202a-\u202e\u2066-\u2069])+[^\s<>"'`\\\u0000-\u001f\u202a-\u202e\u2066-\u2069.,:;!?()[\]{}])/i;
+
+/**
+ * Alert text: web addresses become links, and everything else stays exactly as it was sent, because a log
+ * line can contain * or _. There are no [labelled](links) either: anyone who has a webhook's URL can send
+ * an alert, so a link always shows where it goes.
+ */
+export function linkify(text) {
+  return String(text ?? "")
+    .split(ADDRESS)
+    .map((part, i) => {
+      const url = i % 2 ? safeUrl(part) : null; // every second part is an address
+      return url ? `<a href="${escape(url)}" target="_blank" rel="noopener noreferrer">${escape(part)}</a>` : escape(part);
+    })
+    .join("");
+}
+
 // @mentions. Names can contain spaces, so the renderer is told the workspace's member names: at each @
 // the longest matching name is highlighted ("@Mia Chen", or "@MiaChen"), the same rule the server uses
 // for notifications. Anything else (@channel, @llama, unknown names) is highlighted up to the first space.

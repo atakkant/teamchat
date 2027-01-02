@@ -1,5 +1,6 @@
 import { createContext, memo, useContext, useMemo, type ReactNode } from "react";
 import { Linking, Platform, StyleSheet, Text, View } from "react-native";
+import { splitLinks } from "./links";
 import type { Theme } from "./theme";
 
 /**
@@ -91,6 +92,26 @@ function Inline({ line, t, base }: { line: string; t: Theme; base: object }) {
           </Text>
         );
       })}
+    </Text>
+  );
+}
+
+/**
+ * Alert text: web addresses can be tapped, and everything else stays exactly as it was sent, because a log
+ * line can contain * or _. A link always shows where it goes: anyone who has a webhook's URL can send an alert.
+ */
+export function AlertText({ text, t }: { text: string; t: Theme }) {
+  return (
+    <Text style={{ color: t.muted, fontSize: 14, lineHeight: 20 }} selectable>
+      {splitLinks(text).map((part, i) =>
+        part.link ? (
+          <Text key={i} style={{ color: t.accent, textDecorationLine: "underline" }} onPress={() => void Linking.openURL(part.text).catch(() => {})}>
+            {part.text}
+          </Text>
+        ) : (
+          part.text
+        ),
+      )}
     </Text>
   );
 }
